@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sopha Finger — dedo fora da boca</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #181b22;
+    --panel-2: #20242d;
+    --text: #e8eaf0;
+    --muted: #9aa1b2;
+    --accent: #ff8fb1;
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --bad: #f87171;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  button, input, select { font: inherit; color: inherit; }
+  button { background: var(--panel-2); border: 1px solid #333a48; border-radius: 8px;
+    padding: 8px 14px; cursor: pointer; }
+  button:hover { border-color: #4b5466; }
+  button.primary { background: var(--accent); color: #1b0a12; border-color: transparent; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+
+  .app { display: grid; grid-template-columns: 1fr 340px; gap: 16px; padding: 16px; height: 100%; }
+  @media (max-width: 900px) { .app { grid-template-columns: 1fr; height: auto; } }
+
+  /* Área do vídeo (vai para tela cheia junto com o aviso) */
+  .stage { position: relative; background: #000; border-radius: var(--radius); overflow: hidden;
+    min-height: 300px; display: flex; align-items: center; justify-content: center; }
+  .stage:fullscreen { border-radius: 0; }
+  #player, .stage iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  .stage .placeholder { color: var(--muted); text-align: center; padding: 24px; max-width: 420px; }
+
+  .alert { position: absolute; inset: 0; display: none; flex-direction: column; align-items: center;
+    justify-content: center; gap: 12px; text-align: center; z-index: 5;
+    background: rgba(20, 8, 14, .82); backdrop-filter: blur(6px); }
+  .alert.show { display: flex; }
+  .alert .emoji { font-size: clamp(64px, 14vw, 160px); animation: wiggle 1s ease-in-out infinite; }
+  .alert .msg { font-size: clamp(24px, 4.5vw, 54px); font-weight: 700; color: #ffe1ea; padding: 0 24px; }
+  .alert .sub { font-size: clamp(14px, 2vw, 22px); color: #f3b8c9; }
+  @keyframes wiggle { 0%,100% { transform: rotate(-8deg); } 50% { transform: rotate(8deg); } }
+
+  .stage .fs-btn { position: absolute; right: 10px; bottom: 10px; z-index: 6; opacity: .75; }
+  .stage:fullscreen .fs-btn { opacity: .25; }
+  .stage .fs-btn:hover { opacity: 1; }
+
+  /* Painel lateral */
+  .side { display: flex; flex-direction: column; gap: 12px; overflow: auto; }
+  .card { background: var(--panel); border-radius: var(--radius); padding: 14px; }
+  .card h2 { margin: 0 0 10px; font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row + .row { margin-top: 8px; }
+  input[type=text] { flex: 1; min-width: 0; background: var(--panel-2); border: 1px solid #333a48;
+    border-radius: 8px; padding: 8px 10px; }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+  label.check { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+  label.check input { accent-color: var(--accent); width: 16px; height: 16px; }
+  .setting { margin-top: 10px; }
+  .setting .lbl { display: flex; justify-content: space-between; color: var(--muted); font-size: 13px; }
+
+  .cam { position: relative; border-radius: 8px; overflow: hidden; background: #000; aspect-ratio: 4 / 3; }
+  .cam video, .cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+    transform: scaleX(-1); }
+  .cam.hidden-preview video { visibility: hidden; }
+
+  .status { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-weight: 600; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 10px var(--bad); }
+  .meter { height: 6px; background: var(--panel-2); border-radius: 3px; margin-top: 8px; overflow: hidden; }
+  .meter > div { height: 100%; width: 0; background: var(--accent); transition: width .1s linear; }
+
+  .stats { display: flex; gap: 12px; }
+  .stat { flex: 1; background: var(--panel-2); border-radius: 8px; padding: 10px; text-align: center; }
+  .stat b { display: block; font-size: 26px; }
+  .stat span { color: var(--muted); font-size: 12px; }
+  .hint { color: var(--muted); font-size: 12.5px; margin: 8px 0 0; }
+  .warnbox { background: #3a2a0c; color: #fde68a; border-radius: 8px; padding: 10px; font-size: 13px; display: none; }
+  .warnbox.show { display: block; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="stage" id="stage">
+    <div class="placeholder" id="placeholder">
+      <p style="font-size:48px;margin:0">📺</p>
+      <p>Cole o link de um vídeo ou playlist do YouTube no painel ao lado e clique em <b>Carregar</b>.</p>
+      <p>Depois clique em <b>Ligar câmera</b>. Se o dedo for para a boca, o vídeo pausa.</p>
+    </div>
+    <div id="player"></div>
+    <div class="alert" id="alert">
+      <div class="emoji">✋</div>
+      <div class="msg" id="alertMsg">Tira o dedinho da boca!</div>
+      <div class="sub">O vídeo volta quando o dedo sair 😊</div>
+    </div>
+    <button class="fs-btn" id="fsBtn" title="Tela cheia (o aviso continua aparecendo)">⛶ Tela cheia</button>
+  </div>
+
+  <aside class="side">
+    <div class="warnbox" id="fileWarn">
+      Esta página foi aberta direto do arquivo (<code>file://</code>). O YouTube não toca vídeos assim.
+      Abra pelo <code>iniciar.bat</code> / <code>iniciar.sh</code> ou pelo link do GitHub Pages (veja o README).
+    </div>
+
+    <div class="card">
+      <h2>Vídeo</h2>
+      <div class="row">
+        <input type="text" id="ytUrl" placeholder="https://www.youtube.com/watch?v=...">
+        <button id="loadBtn">Carregar</button>
+      </div>
+      <p class="hint">Aceita link de vídeo, de playlist ou de Shorts.</p>
+    </div>
+
+    <div class="card">
+      <h2>Câmera</h2>
+      <div class="cam" id="camBox">
+        <video id="cam" playsinline muted></video>
+        <canvas id="overlay"></canvas>
+      </div>
+      <div class="status"><span class="dot" id="dot"></span><span id="statusText">Câmera desligada</span></div>
+      <div class="meter"><div id="meter"></div></div>
+      <div class="row" style="margin-top:12px">
+        <button class="primary" id="camBtn">Ligar câmera</button>
+        <select id="camSelect" style="flex:1;min-width:0;display:none"></select>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Hoje</h2>
+      <div class="stats">
+        <div class="stat"><b id="countToday">0</b><span>vezes</span></div>
+        <div class="stat"><b id="timeToday">0s</b><span>com o dedo na boca</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Ajustes</h2>
+      <div class="setting">
+        <div class="lbl"><span>Sensibilidade (distância dedo → boca)</span><span id="sensVal"></span></div>
+        <input type="range" id="sens" min="10" max="45" step="1">
+      </div>
+      <div class="setting">
+        <div class="lbl"><span>Tempo até pausar</span><span id="holdVal"></span></div>
+        <input type="range" id="hold" min="100" max="2000" step="50">
+      </div>
+      <div class="setting">
+        <div class="lbl"><span>Esperar antes de voltar a tocar</span><span id="releaseVal"></span></div>
+        <input type="range" id="release" min="500" max="5000" step="250">
+      </div>
+      <div class="setting"><label class="check"><input type="checkbox" id="autoResume"> Voltar a tocar sozinho quando o dedo sair</label></div>
+      <div class="setting"><label class="check"><input type="checkbox" id="sound"> Tocar um som de aviso</label></div>
+      <div class="setting"><label class="check"><input type="checkbox" id="voice"> Falar a mensagem em voz alta</label></div>
+      <div class="setting"><label class="check"><input type="checkbox" id="showPreview"> Mostrar imagem da câmera</label></div>
+      <div class="setting"><label class="check"><input type="checkbox" id="showMarks"> Desenhar pontos da mão e da boca</label></div>
+      <div class="setting">
+        <div class="lbl"><span>Mensagem</span></div>
+        <input type="text" id="message" style="width:100%;margin-top:4px">
+      </div>
+      <p class="hint">Tudo roda no seu computador. Nenhuma imagem da câmera é enviada para lugar nenhum.</p>
+    </div>
+  </aside>
+</div>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker, FaceLandmarker }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/vision_bundle.mjs";
+
+const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/wasm";
+const HAND_MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const FACE_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+
+const $ = (id) => document.getElementById(id);
+
+// ---------- Ajustes (salvos no navegador) ----------
+const DEFAULTS = {
+  sens: 24, hold: 400, release: 1500, autoResume: true, sound: true, voice: false,
+  showPreview: true, showMarks: true, message: "Tira o dedinho da boca!", lastUrl: "",
+};
+const settings = { ...DEFAULTS, ...JSON.parse(localStorage.getItem("sopha.settings") || "{}") };
+const save = () => localStorage.setItem("sopha.settings", JSON.stringify(settings));
+
+function bindRange(id, fmt) {
+  const el = $(id), out = $(id + "Val");
+  el.value = settings[id];
+  const show = () => { out.textContent = fmt(+el.value); };
+  el.addEventListener("input", () => { settings[id] = +el.value; show(); save(); });
+  show();
+}
+function bindCheck(id, onChange) {
+  const el = $(id);
+  el.checked = settings[id];
+  el.addEventListener("change", () => { settings[id] = el.checked; save(); onChange?.(); });
+}
+bindRange("sens", (v) => v <= 18 ? `${v} (só bem dentro)` : v >= 32 ? `${v} (bem sensível)` : `${v}`);
+bindRange("hold", (v) => `${(v / 1000).toFixed(2)} s`);
+bindRange("release", (v) => `${(v / 1000).toFixed(1)} s`);
+bindCheck("autoResume");
+bindCheck("sound");
+bindCheck("voice");
+bindCheck("showPreview", () => $("camBox").classList.toggle("hidden-preview", !settings.showPreview));
+bindCheck("showMarks");
+$("camBox").classList.toggle("hidden-preview", !settings.showPreview);
+$("message").value = settings.message;
+$("message").addEventListener("input", (e) => {
+  settings.message = e.target.value || DEFAULTS.message; save(); $("alertMsg").textContent = settings.message;
+});
+$("alertMsg").textContent = settings.message;
+
+if (location.protocol === "file:") $("fileWarn").classList.add("show");
+
+// ---------- Estatísticas do dia ----------
+const todayKey = () => "sopha.stats." + new Date().toLocaleDateString("sv-SE");
+let stats = JSON.parse(localStorage.getItem(todayKey()) || '{"count":0,"ms":0}');
+let statsDay = todayKey();
+function renderStats() {
+  if (statsDay !== todayKey()) { statsDay = todayKey(); stats = { count: 0, ms: 0 }; }
+  $("countToday").textContent = stats.count;
+  const s = Math.round(stats.ms / 1000);
+  $("timeToday").textContent = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}`;
+}
+const saveStats = () => localStorage.setItem(statsDay, JSON.stringify(stats));
+renderStats();
+
+// ---------- YouTube ----------
+let player = null, ytReady = false, pendingLoad = null;
+window.onYouTubeIframeAPIReady = () => { ytReady = true; if (pendingLoad) loadVideo(pendingLoad); };
+const tag = document.createElement("script");
+tag.src = "https://www.youtube.com/iframe_api";
+document.head.appendChild(tag);
+
+function parseYouTube(input) {
+  const s = input.trim();
+  if (/^[\w-]{11}$/.test(s)) return { videoId: s };
+  let u;
+  try { u = new URL(s.startsWith("http") ? s : "https://" + s); } catch { return null; }
+  const list = u.searchParams.get("list");
+  let videoId = u.searchParams.get("v");
+  const host = u.hostname.replace(/^www\.|^m\./, "");
+  if (host === "youtu.be") videoId = u.pathname.slice(1, 12);
+  const m = u.pathname.match(/\/(shorts|embed|live)\/([\w-]{11})/);
+  if (m) videoId = m[2];
+  if (!videoId && !list) return null;
+  return { videoId, list };
+}
+
+function loadVideo(src) {
+  if (!ytReady) { pendingLoad = src; return; }
+  $("placeholder").style.display = "none";
+  const playerVars = { fs: 0, rel: 0, modestbranding: 1, playsinline: 1, autoplay: 1 };
+  if (src.list) { playerVars.listType = "playlist"; playerVars.list = src.list; }
+  if (player) {
+    if (src.list) player.loadPlaylist({ list: src.list, listType: "playlist" });
+    else player.loadVideoById(src.videoId);
+    return;
+  }
+  player = new YT.Player("player", {
+    videoId: src.videoId || undefined,
+    playerVars,
+    events: { onReady: (e) => e.target.playVideo() },
+  });
+}
+
+$("ytUrl").value = settings.lastUrl;
+$("loadBtn").addEventListener("click", () => {
+  const src = parseYouTube($("ytUrl").value);
+  if (!src) { alert("Não reconheci esse link do YouTube."); return; }
+  settings.lastUrl = $("ytUrl").value.trim(); save();
+  loadVideo(src);
+});
+$("ytUrl").addEventListener("keydown", (e) => { if (e.key === "Enter") $("loadBtn").click(); });
+
+function isPlaying() {
+  const st = player?.getPlayerState?.();
+  return st === 1 || st === 3; // 1 = tocando, 3 = carregando
+}
+
+// Tela cheia: colocamos a área inteira (vídeo + aviso) em tela cheia,
+// assim o aviso aparece por cima do vídeo.
+$("fsBtn").addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else $("stage").requestFullscreen?.();
+});
+
+// ---------- Avisos (som e voz) ----------
+let audioCtx = null;
+function chime() {
+  if (!settings.sound) return;
+  audioCtx ??= new AudioContext();
+  const t0 = audioCtx.currentTime;
+  [660, 880].forEach((f, i) => {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = "sine"; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t0 + i * 0.18);
+    g.gain.linearRampToValueAtTime(0.25, t0 + i * 0.18 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + i * 0.18 + 0.35);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(t0 + i * 0.18); o.stop(t0 + i * 0.18 + 0.4);
+  });
+}
+function speak() {
+  if (!settings.voice || !("speechSynthesis" in window)) return;
+  const u = new SpeechSynthesisUtterance(settings.message);
+  u.lang = "pt-BR"; u.rate = 0.95; u.pitch = 1.2;
+  speechSynthesis.cancel(); speechSynthesis.speak(u);
+}
+
+// ---------- Câmera + detecção ----------
+let hands = null, face = null, stream = null, running = false;
+const video = $("cam"), canvas = $("overlay"), ctx = canvas.getContext("2d");
+
+function setStatus(kind, text) {
+  $("dot").className = "dot " + kind;
+  $("statusText").textContent = text;
+}
+
+async function loadModels() {
+  setStatus("warn", "Carregando detector (só na primeira vez demora)…");
+  const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+  const make = async (delegate) => Promise.all([
+    HandLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: HAND_MODEL, delegate },
+      runningMode: "VIDEO", numHands: 2,
+      minHandDetectionConfidence: 0.4, minHandPresenceConfidence: 0.4, minTrackingConfidence: 0.4,
+    }),
+    FaceLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: FACE_MODEL, delegate },
+      runningMode: "VIDEO", numFaces: 1,
+      minFaceDetectionConfidence: 0.4, minFacePresenceConfidence: 0.4, minTrackingConfidence: 0.4,
+    }),
+  ]);
+  try { [hands, face] = await make("GPU"); }
+  catch (e) { console.warn("GPU indisponível, usando CPU", e); [hands, face] = await make("CPU"); }
+}
+
+async function listCameras() {
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+  const sel = $("camSelect");
+  sel.innerHTML = "";
+  devs.forEach((d, i) => sel.add(new Option(d.label || `Câmera ${i + 1}`, d.deviceId)));
+  sel.style.display = devs.length > 1 ? "" : "none";
+  const current = stream?.getVideoTracks()[0]?.getSettings().deviceId;
+  if (current) sel.value = current;
+}
+
+async function startCamera(deviceId) {
+  stream?.getTracks().forEach((t) => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: deviceId ? { deviceId: { exact: deviceId }, width: 640, height: 480 }
+                    : { width: 640, height: 480, facingMode: "user" },
+    audio: false,
+  });
+  video.srcObject = stream;
+  await video.play();
+  canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+}
+
+$("camBtn").addEventListener("click", async () => {
+  if (running) { stopAll(); return; }
+  $("camBtn").disabled = true;
+  try {
+    audioCtx ??= new AudioContext(); // libera o áudio enquanto há um clique
+    if (!hands) await loadModels();
+    await startCamera(settings.cameraId);
+    await listCameras();
+    running = true;
+    $("camBtn").textContent = "Desligar câmera";
+    requestAnimationFrame(loop);
+  } catch (e) {
+    console.error(e);
+    setStatus("bad", e.name === "NotAllowedError"
+      ? "Permissão da câmera negada. Libere no ícone ao lado do endereço."
+      : "Não foi possível iniciar: " + (e.message || e));
+  } finally { $("camBtn").disabled = false; }
+});
+$("camSelect").addEventListener("change", async (e) => {
+  settings.cameraId = e.target.value; save();
+  await startCamera(settings.cameraId);
+});
+
+function stopAll() {
+  running = false;
+  stream?.getTracks().forEach((t) => t.stop());
+  stream = null;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  setStatus("", "Câmera desligada");
+  $("camBtn").textContent = "Ligar câmera";
+  if (alerting) endAlert(false);
+}
+
+// Pontos da mão MediaPipe: ponta (4,8,12,16,20) e a junta logo abaixo (3,7,11,15,19).
+// A junta ajuda quando o polegar está dentro da boca e a ponta fica escondida.
+const FINGER_POINTS = [3, 4, 7, 8, 11, 12, 15, 16, 19, 20];
+// Pontos do rosto: lábios (13 cima, 14 baixo, 61 e 291 cantos) e laterais do rosto (234, 454).
+const LIP_TOP = 13, LIP_BOTTOM = 14, LIP_LEFT = 61, LIP_RIGHT = 291, FACE_L = 234, FACE_R = 454;
+
+let lastMouth = null;          // { x, y, scale, t } última boca vista (a mão pode tapar o rosto)
+let score = 0;                 // 0..hold ms acumulados com dedo na boca
+let lastFrameT = 0, lastDetectT = 0;
+let alerting = false, pausedByUs = false, clearSince = 0, alertStart = 0;
+
+function detect(now) {
+  const W = video.videoWidth, H = video.videoHeight;
+  const fr = face.detectForVideo(video, now);
+  const hr = hands.detectForVideo(video, now);
+
+  let mouth = null, faceSeen = false;
+  const fl = fr.faceLandmarks?.[0];
+  if (fl) {
+    faceSeen = true;
+    const p = (i) => ({ x: fl[i].x * W, y: fl[i].y * H });
+    const top = p(LIP_TOP), bot = p(LIP_BOTTOM), l = p(LIP_LEFT), r = p(LIP_RIGHT);
+    const fw = Math.hypot(p(FACE_L).x - p(FACE_R).x, p(FACE_L).y - p(FACE_R).y);
+    mouth = { x: (top.x + bot.x + l.x + r.x) / 4, y: (top.y + bot.y + l.y + r.y) / 4, scale: fw, t: now };
+    lastMouth = mouth;
+  } else if (lastMouth && now - lastMouth.t < 2000) {
+    mouth = lastMouth; // rosto escondido pela mão: usa a última posição da boca
+  }
+
+  let best = Infinity, bestPt = null;
+  const handPts = [];
+  for (const hl of hr.landmarks || []) {
+    const pts = hl.map((q) => ({ x: q.x * W, y: q.y * H }));
+    handPts.push(pts);
+    if (!mouth) continue;
+    for (const i of FINGER_POINTS) {
+      const d = Math.hypot(pts[i].x - mouth.x, pts[i].y - mouth.y) / mouth.scale;
+      if (d < best) { best = d; bestPt = pts[i]; }
+    }
+  }
+  const threshold = settings.sens / 100;
+  const near = best < threshold;
+  return { mouth, faceSeen, handPts, best, bestPt, near, threshold, W, H };
+}
+
+function draw(r) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!settings.showMarks) return;
+  if (r.mouth) {
+    ctx.beginPath();
+    ctx.arc(r.mouth.x, r.mouth.y, r.threshold * r.mouth.scale, 0, Math.PI * 2);
+    ctx.strokeStyle = r.near ? "#f87171" : r.faceSeen ? "#4ade80" : "#fbbf24";
+    ctx.lineWidth = 3; ctx.stroke();
+  }
+  ctx.fillStyle = "#ff8fb1";
+  for (const pts of r.handPts) {
+    for (const i of FINGER_POINTS) {
+      ctx.beginPath(); ctx.arc(pts[i].x, pts[i].y, 4, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+}
+
+function startAlert(now) {
+  alerting = true; alertStart = now;
+  stats.count++; saveStats(); renderStats();
+  $("alert").classList.add("show");
+  if (isPlaying()) { player.pauseVideo(); pausedByUs = true; }
+  chime(); speak();
+}
+function endAlert(resume) {
+  alerting = false;
+  $("alert").classList.remove("show");
+  if (resume && pausedByUs && settings.autoResume) player?.playVideo();
+  pausedByUs = false;
+}
+
+function loop(now) {
+  if (!running) return;
+  requestAnimationFrame(loop);
+  if (video.readyState < 2 || now - lastDetectT < 66) return; // ~15 detecções/s bastam
+  const dt = lastFrameT ? Math.min(now - lastFrameT, 250) : 0;
+  lastFrameT = lastDetectT = now;
+
+  const r = detect(now);
+  draw(r);
+
+  // Pontuação com "memória": sobe quando o dedo está perto, desce devagar quando some
+  // por um quadro ou outro (evita piscar).
+  score = r.near ? Math.min(settings.hold, score + dt) : Math.max(0, score - dt * 0.5);
+  $("meter").style.width = `${(score / settings.hold) * 100}%`;
+
+  if (!alerting && score >= settings.hold) startAlert(now);
+
+  if (alerting) {
+    stats.ms += dt;
+    // Se alguém apertar play enquanto o dedo está na boca, pausa de novo.
+    if (r.near && isPlaying()) { player.pauseVideo(); pausedByUs = true; }
+    if (r.near) clearSince = 0;
+    else if (!clearSince) clearSince = now;
+    else if (now - clearSince >= settings.release) {
+      saveStats(); renderStats();
+      endAlert(true); score = 0; clearSince = 0;
+    }
+    if (Math.round(stats.ms / 1000) !== Math.round((stats.ms - dt) / 1000)) renderStats();
+  }
+
+  if (alerting) setStatus("bad", "Dedo na boca!");
+  else if (r.near) setStatus("warn", "Dedo perto da boca…");
+  else if (r.faceSeen) setStatus("ok", r.handPts.length ? "Tudo certo (mão à vista)" : "Tudo certo");
+  else if (r.mouth) setStatus("warn", "Rosto tapado, usando a última posição");
+  else setStatus("warn", "Não estou vendo o rosto");
+}
+
+document.addEventListener("visibilitychange", () => { lastFrameT = 0; });
+</script>
+</body>
+</html>
