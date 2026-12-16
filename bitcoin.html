@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BTC — alerta de preço</title>
+<style>
+  :root {
+    --bg: #0f1115; --card: #181b22; --line: #2a2f3a; --text: #e8eaf0; --muted: #9aa1b2;
+    --up: #2fbf71; --down: #e5484d; --accent: #f7931a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 16px; color: var(--muted); }
+  h1 b { color: var(--accent); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+  .price { font-size: 56px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -1px; line-height: 1.1; }
+  .row { display: flex; gap: 16px; flex-wrap: wrap; align-items: baseline; color: var(--muted); font-size: 14px; margin-top: 8px; }
+  .up { color: var(--up); } .down { color: var(--down); }
+  .band { margin-top: 16px; }
+  .band-bar { position: relative; height: 10px; background: var(--line); border-radius: 5px; overflow: hidden; }
+  .band-fill { position: absolute; top: 0; left: 0; bottom: 0; background: var(--accent); border-radius: 5px; transition: width .4s; }
+  .band-labels { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .banner { display: none; border-radius: 12px; padding: 16px 20px; margin-bottom: 16px; font-size: 20px; font-weight: 600; }
+  .banner.show { display: block; animation: pulse 1s ease-in-out 3; }
+  .banner.up { background: rgba(47,191,113,.15); border: 1px solid var(--up); color: var(--up); }
+  .banner.down { background: rgba(229,72,77,.15); border: 1px solid var(--down); color: var(--down); }
+  @keyframes pulse { 50% { transform: scale(1.02); } }
+  label { display: block; font-size: 14px; color: var(--muted); margin-bottom: 12px; }
+  label span { display: block; margin-bottom: 4px; }
+  input[type=number], input[type=text] { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font-size: 15px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0 16px; }
+  .checks label { display: flex; gap: 8px; align-items: center; color: var(--text); }
+  button { padding: 9px 14px; border-radius: 8px; border: 1px solid var(--line); background: #232834; color: var(--text); font-size: 14px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #111; font-weight: 600; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+  td, th { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 500; }
+  .empty { color: var(--muted); font-size: 14px; }
+  .status { font-size: 13px; color: var(--muted); }
+  .status.err { color: var(--down); }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  small { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1><b>₿</b> Bitcoin em dólar · alerta de mudança de faixa</h1>
+
+  <div id="banner" class="banner"></div>
+
+  <div class="card">
+    <div class="price" id="price">—</div>
+    <div class="row">
+      <span id="change"></span>
+      <span id="updated" class="status">carregando…</span>
+    </div>
+    <div class="band">
+      <div class="band-bar"><div class="band-fill" id="bandFill" style="width:0"></div></div>
+      <div class="band-labels"><span id="bandLow">—</span><span id="bandMid"></span><span id="bandHigh">—</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Configuração</h2>
+    <div class="grid">
+      <label><span>Avisar a cada (US$)</span><input type="number" id="step" min="10" step="10"></label>
+      <label><span>Margem contra "pisca-pisca" (US$)</span><input type="number" id="buffer" min="0" step="10"></label>
+      <label><span>Checar a cada (segundos)</span><input type="number" id="interval" min="5" step="5"></label>
+    </div>
+    <div class="checks grid">
+      <label><input type="checkbox" id="sound"> Tocar som</label>
+      <label><input type="checkbox" id="voice"> Falar em voz alta</label>
+      <label><input type="checkbox" id="notify"> Notificação do sistema</label>
+    </div>
+    <label><span>Enviar também para o celular pelo ntfy.sh (opcional: nome do tópico)</span>
+      <input type="text" id="ntfy" placeholder="ex.: btc-alerta-8273xq (deixe vazio para não enviar)"></label>
+    <div class="actions">
+      <button class="primary" id="test">Testar alerta</button>
+      <button id="clear">Limpar histórico</button>
+    </div>
+    <p><small id="hint"></small></p>
+  </div>
+
+  <div class="card">
+    <h2>Histórico de alertas</h2>
+    <div id="historyEmpty" class="empty">Nenhuma mudança de faixa ainda.</div>
+    <table id="historyTable" hidden>
+      <thead><tr><th>Quando</th><th>Mudança</th><th>Preço</th></tr></thead>
+      <tbody id="history"></tbody>
+    </table>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const usd = (n, d = 2) => "US$ " + n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+const k = (n) => (n >= 1000 && n % 1000 === 0) ? (n / 1000) + " mil" : usd(n, 0);
+
+// ---------- configuração salva no navegador ----------
+const DEFAULTS = { step: 1000, buffer: 50, interval: 15, sound: true, voice: false, notify: true, ntfy: "" };
+const cfg = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem("btc.cfg") || "{}"));
+const saveCfg = () => localStorage.setItem("btc.cfg", JSON.stringify(cfg));
+let history = JSON.parse(localStorage.getItem("btc.history") || "[]");
+let level = null;          // faixa atual: floor(preço / passo)
+let firstPrice = null;     // preço quando a página abriu
+let timer = null;
+
+for (const key of ["step", "buffer", "interval"]) {
+  $(key).value = cfg[key];
+  $(key).addEventListener("change", () => {
+    const v = Number($(key).value);
+    if (!(v >= Number($(key).min))) { $(key).value = cfg[key]; return; }
+    cfg[key] = v; saveCfg();
+    if (key === "step") level = null;      // recomeça a contagem de faixas
+    if (key === "interval") schedule();
+    if (lastPrice) render(lastPrice);
+  });
+}
+for (const key of ["sound", "voice", "notify"]) {
+  $(key).checked = cfg[key];
+  $(key).addEventListener("change", () => {
+    cfg[key] = $(key).checked; saveCfg();
+    if (key === "notify" && cfg.notify) askNotify();
+  });
+}
+$("ntfy").value = cfg.ntfy;
+$("ntfy").addEventListener("change", () => { cfg.ntfy = $("ntfy").value.trim(); saveCfg(); });
+
+// ---------- fontes de preço (tenta a próxima se uma falhar) ----------
+const SOURCES = [
+  ["Coinbase", "https://api.coinbase.com/v2/prices/BTC-USD/spot", (j) => +j.data.amount],
+  ["Kraken", "https://api.kraken.com/0/public/Ticker?pair=XBTUSD", (j) => +Object.values(j.result)[0].c[0]],
+  ["CoinGecko", "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd", (j) => +j.bitcoin.usd],
+  ["Binance", "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT", (j) => +j.price],
+];
+async function fetchPrice() {
+  for (const [name, url, parse] of SOURCES) {
+    try {
+      const r = await fetch(url, { cache: "no-store" });
+      if (!r.ok) continue;
+      const p = parse(await r.json());
+      if (p > 0 && isFinite(p)) return { price: p, source: name };
+    } catch (e) { /* tenta a próxima */ }
+  }
+  throw new Error("nenhuma fonte respondeu");
+}
+
+// ---------- lógica das faixas ----------
+let lastPrice = null;
+function checkLevel(price) {
+  const step = cfg.step;
+  const newLevel = Math.floor(price / step);
+  if (level === null) { level = newLevel; return; }
+  if (newLevel === level) return;
+  // margem: só confirma se o preço passou da fronteira com folga
+  const boundary = newLevel > level ? newLevel * step : (newLevel + 1) * step;
+  if (Math.abs(price - boundary) < cfg.buffer) return;
+  const from = level;
+  level = newLevel;
+  alertChange(from, newLevel, price);
+}
+
+function alertChange(from, to, price) {
+  const step = cfg.step;
+  const up = to > from;
+  // "de 42 para 41": usa o início da faixa para cada lado
+  const fromLabel = k(from * step);
+  const toLabel = k(up ? to * step : (to + 1) * step);
+  const crossed = Math.abs(to - from);
+  const text = up
+    ? `▲ Subiu: passou de ${toLabel}` + (crossed > 1 ? ` (subiu ${crossed} faixas desde ${fromLabel})` : "")
+    : `▼ Caiu: ficou abaixo de ${toLabel}` + (crossed > 1 ? ` (caiu ${crossed} faixas desde ${fromLabel})` : "");
+  const full = `${text} · agora ${usd(price)}`;
+
+  history.unshift({ t: Date.now(), up, text, price });
+  history = history.slice(0, 200);
+  localStorage.setItem("btc.history", JSON.stringify(history));
+  renderHistory();
+
+  const b = $("banner");
+  b.className = "banner"; void b.offsetWidth;
+  b.className = "banner show " + (up ? "up" : "down");
+  b.textContent = full;
+
+  if (cfg.sound) beep(up);
+  if (cfg.voice && "speechSynthesis" in window) {
+    const u = new SpeechSynthesisUtterance(up
+      ? `Bitcoin subiu. Passou de ${toLabel} dólares.`
+      : `Bitcoin caiu. Ficou abaixo de ${toLabel} dólares.`);
+    u.lang = "pt-BR"; speechSynthesis.speak(u);
+  }
+  if (cfg.notify && "Notification" in window && Notification.permission === "granted") {
+    new Notification(up ? "Bitcoin subiu ▲" : "Bitcoin caiu ▼", { body: full, tag: "btc", renotify: true });
+  }
+  if (cfg.ntfy) {
+    fetch("https://ntfy.sh/" + encodeURIComponent(cfg.ntfy), {
+      method: "POST", body: full,
+      headers: { "Title": up ? "Bitcoin subiu" : "Bitcoin caiu", "Tags": up ? "chart_with_upwards_trend" : "chart_with_downwards_trend", "Priority": "high" },
+    }).catch(() => {});
+  }
+  flashTitle(up ? "▲ BTC subiu" : "▼ BTC caiu");
+}
+
+// ---------- som: dois bipes subindo ou descendo ----------
+let audioCtx = null;
+function beep(up) {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const notes = up ? [660, 880, 1100] : [880, 660, 440];
+    notes.forEach((f, i) => {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      const t = audioCtx.currentTime + i * 0.18;
+      o.frequency.value = f; o.type = "sine";
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.3, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
+      o.connect(g).connect(audioCtx.destination);
+      o.start(t); o.stop(t + 0.17);
+    });
+  } catch (e) {}
+}
+
+let titleTimer = null;
+function flashTitle(msg) {
+  clearInterval(titleTimer);
+  let on = true, n = 0;
+  titleTimer = setInterval(() => {
+    document.title = on ? msg : baseTitle();
+    on = !on;
+    if (++n > 20 && !document.hidden) { clearInterval(titleTimer); titleTimer = null; document.title = baseTitle(); }
+  }, 800);
+}
+const baseTitle = () => lastPrice ? `${usd(lastPrice, 0)} · BTC` : "BTC — alerta de preço";
+
+function askNotify() {
+  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().then(updateHint);
+}
+function updateHint() {
+  let h = "Deixe esta aba aberta (pode ficar em segundo plano). ";
+  if (!("Notification" in window)) h += "Este navegador não mostra notificações do sistema.";
+  else if (Notification.permission === "denied") h += "As notificações estão bloqueadas para esta página: libere no cadeado ao lado do endereço.";
+  else if (Notification.permission === "default") h += "Clique em “Testar alerta” para o navegador pedir permissão de notificação e liberar o som.";
+  if (location.protocol === "file:") h += " Atenção: aberta como arquivo, a notificação não funciona. Use o bitcoin.bat / bitcoin.sh.";
+  $("hint").textContent = h;
+}
+
+// ---------- tela ----------
+function render(price) {
+  $("price").textContent = usd(price);
+  const step = cfg.step, lvl = Math.floor(price / step);
+  const low = lvl * step, high = low + step;
+  $("bandLow").textContent = k(low);
+  $("bandHigh").textContent = k(high);
+  $("bandMid").textContent = `faltam ${usd(high - price, 0)} para subir · ${usd(price - low, 0)} para cair`;
+  $("bandFill").style.width = ((price - low) / step * 100).toFixed(1) + "%";
+  if (firstPrice) {
+    const d = price - firstPrice, pct = d / firstPrice * 100;
+    $("change").innerHTML = `<span class="${d >= 0 ? "up" : "down"}">${d >= 0 ? "+" : "−"}${usd(Math.abs(d))} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)</span> desde que abriu`;
+  }
+  if (!titleTimer) document.title = baseTitle();
+}
+
+function renderHistory() {
+  $("historyEmpty").hidden = history.length > 0;
+  $("historyTable").hidden = history.length === 0;
+  $("history").innerHTML = history.map((h) => {
+    const d = new Date(h.t);
+    return `<tr><td>${d.toLocaleDateString("pt-BR")} ${d.toLocaleTimeString("pt-BR")}</td>` +
+      `<td class="${h.up ? "up" : "down"}">${h.text}</td><td>${usd(h.price)}</td></tr>`;
+  }).join("");
+}
+
+async function tick() {
+  try {
+    const { price, source } = await fetchPrice();
+    lastPrice = price;
+    if (firstPrice === null) firstPrice = price;
+    checkLevel(price);
+    render(price);
+    $("updated").className = "status";
+    $("updated").textContent = `atualizado ${new Date().toLocaleTimeString("pt-BR")} · fonte: ${source}`;
+  } catch (e) {
+    $("updated").className = "status err";
+    $("updated").textContent = `sem conexão com as fontes de preço (${new Date().toLocaleTimeString("pt-BR")}) — tentando de novo`;
+  }
+}
+function schedule() { clearInterval(timer); timer = setInterval(tick, cfg.interval * 1000); }
+
+$("test").addEventListener("click", () => {
+  askNotify();
+  const p = lastPrice || 42000, l = Math.floor(p / cfg.step);
+  alertChange(l + 1, l, p);
+  history.shift(); localStorage.setItem("btc.history", JSON.stringify(history)); renderHistory(); // teste não entra no histórico
+});
+$("clear").addEventListener("click", () => { history = []; localStorage.removeItem("btc.history"); renderHistory(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && titleTimer) { clearInterval(titleTimer); titleTimer = null; document.title = baseTitle(); } });
+
+updateHint();
+renderHistory();
+tick();
+schedule();
+</script>
+</body>
+</html>

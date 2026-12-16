@@ -53,3 +53,41 @@ O painel **Hoje** conta quantas vezes aconteceu e por quanto tempo, para você a
 - `index.html` – o app inteiro (página, detector e player).
 - `iniciar.bat` + `servidor.ps1` – servidor local no Windows (usa o PowerShell que já vem no Windows, não precisa instalar nada).
 - `iniciar.sh` – servidor local no Mac/Linux (usa Python 3).
+
+---
+
+# Alerta de preço do Bitcoin ₿
+
+Página que acompanha o preço do Bitcoin em dólar e avisa toda vez que ele **muda de faixa de US$ 1.000**,
+nos dois sentidos: caiu de 42 mil para 41 mil, de 40 mil para 39 mil, ou subiu de 41 mil para 42 mil, e assim por diante.
+
+## Como usar
+
+- **Windows:** dois cliques em **`bitcoin.bat`** (abre `http://localhost:8766/bitcoin.html`).
+- **Mac / Linux:** `./bitcoin.sh`
+
+Clique em **Testar alerta** uma vez: o navegador pede permissão para mostrar notificações e libera o som.
+Depois é só deixar a aba aberta (pode ficar minimizada ou em segundo plano).
+
+## Como avisa
+
+- Som (três bipes subindo ou descendo), faixa colorida na página e o título da aba piscando.
+- Notificação do sistema (aparece mesmo com o navegador minimizado).
+- Voz em português, se ligar a opção.
+- **No celular (opcional):** instale o app gratuito **ntfy** (Android/iPhone), inscreva-se num tópico com um nome difícil de adivinhar
+  e coloque o mesmo nome no campo "ntfy.sh" da página. Os alertas chegam como notificação no celular.
+  Atenção: quem souber o nome do tópico também vê as mensagens.
+
+## Ajustes
+
+| Ajuste | Para que serve |
+|---|---|
+| Avisar a cada (US$) | Tamanho da faixa. 1000 = avisa a cada mil dólares. Pode usar 500, 2000 etc. |
+| Margem contra "pisca-pisca" | Quando o preço fica oscilando em cima de 42.000, ele só avisa depois de passar a fronteira por essa folga (padrão US$ 50). |
+| Checar a cada (segundos) | De quanto em quanto tempo busca o preço (padrão 15 s). |
+
+O preço vem da Coinbase; se ela não responder, tenta Kraken, CoinGecko e Binance.
+O histórico de alertas fica salvo no navegador.
+
+**Limitações:** só funciona com o computador ligado e a aba aberta. Com a aba em segundo plano por muito tempo,
+o Chrome pode reduzir a checagem para uma vez por minuto.

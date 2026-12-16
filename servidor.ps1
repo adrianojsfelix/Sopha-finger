@@ -1,11 +1,11 @@
 # Servidor local mínimo para o Sopha Finger (Windows já vem com PowerShell, não precisa instalar nada).
-param([int]$Port = 8765)
+param([int]$Port = 8765, [string]$Page = "")
 $root = $PSScriptRoot
 $listener = New-Object System.Net.HttpListener
 $listener.Prefixes.Add("http://localhost:$Port/")
 $listener.Start()
 Write-Host "Sopha Finger rodando em http://localhost:$Port/  (feche esta janela para parar)"
-Start-Process "http://localhost:$Port/"
+Start-Process "http://localhost:$Port/$Page"
 $types = @{ ".html"="text/html; charset=utf-8"; ".js"="text/javascript"; ".css"="text/css"; ".png"="image/png"; ".ico"="image/x-icon" }
 while ($listener.IsListening) {
   $ctx = $listener.GetContext()
