@@ -91,3 +91,39 @@ O histórico de alertas fica salvo no navegador.
 
 **Limitações:** só funciona com o computador ligado e a aba aberta. Com a aba em segundo plano por muito tempo,
 o Chrome pode reduzir a checagem para uma vez por minuto.
+
+## Versão para o celular (sem computador ligado) 📱
+
+Esta versão roda sozinha nos servidores do GitHub, a cada 5 minutos, e manda o alerta direto para o celular pelo app **ntfy**.
+É grátis, porque o repositório é público.
+
+### Configurar (uma vez só)
+
+1. **No celular:** instale o app **ntfy** (Play Store ou App Store), toque em **+** e inscreva-se num tópico com um nome
+   difícil de adivinhar, por exemplo `btc-alerta-7f3k9q2m`. Quem souber esse nome também recebe os alertas, por isso não use algo óbvio.
+2. **No GitHub:** abra o repositório → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**.
+   - Name: `NTFY_TOPIC`
+   - Secret: o mesmo nome de tópico do passo 1.
+3. **Testar:** aba **Actions** → **Alerta Bitcoin** → **Run workflow** (com "Só mandar uma notificação de teste" marcado).
+   Em menos de um minuto chega "Teste do alerta de Bitcoin" no celular.
+
+Pronto. Na primeira checagem automática chega "Monitor do Bitcoin ligado" com o preço e as próximas fronteiras.
+Depois disso, só chega notificação quando o preço muda de faixa.
+
+### Ajustes (opcional)
+
+Em **Settings → Secrets and variables → Actions → aba Variables** dá para criar:
+
+| Variável | Padrão | Para que serve |
+|---|---|---|
+| `BTC_STEP` | `1000` | Tamanho da faixa em dólares. |
+| `BTC_BUFFER` | `50` | Folga para não apitar quando o preço fica oscilando na fronteira. |
+
+### Bom saber
+
+- O GitHub não garante o horário exato: às vezes a checagem atrasa alguns minutos. Cada execução fica checando a cada 30 segundos por 4 minutos.
+- A faixa atual fica guardada no branch `btc-estado`. Ele só é atualizado quando a faixa muda.
+- O agendamento só funciona no branch principal do repositório.
+- Se o repositório ficar 60 dias sem nenhuma atividade, o GitHub pausa o agendamento e manda um e-mail. Para religar, é só clicar em **Enable workflow** na aba Actions.
+
+Arquivos: `btc_alerta.py` (o verificador) e `.github/workflows/btc-alerta.yml` (o agendamento).

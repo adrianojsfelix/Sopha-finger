@@ -1,0 +1,72 @@
+# Alerta de preço do Bitcoin no celular (via app ntfy).
+# Roda sozinho no GitHub a cada 5 minutos; não precisa de computador ligado.
+# Configuração: crie o secret NTFY_TOPIC (Settings → Secrets and variables → Actions).
+name: Alerta Bitcoin
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      teste:
+        description: "Só mandar uma notificação de teste"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write   # para guardar a faixa atual no branch btc-estado
+
+concurrency:
+  group: btc-alerta
+  cancel-in-progress: false
+
+env:
+  BTC_STEP: ${{ vars.BTC_STEP || '1000' }}
+  BTC_BUFFER: ${{ vars.BTC_BUFFER || '50' }}
+
+jobs:
+  alerta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Teste
+        if: github.event_name == 'workflow_dispatch' && inputs.teste
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          BTC_TEST: "1"
+        run: python3 btc_alerta.py
+
+      - name: Buscar a faixa salva
+        if: github.event_name == 'schedule' || !inputs.teste
+        run: |
+          mkdir -p estado
+          if git fetch --depth=1 origin btc-estado 2>/dev/null; then
+            git show FETCH_HEAD:btc_estado.json > estado/btc_estado.json || true
+          fi
+
+      - name: Checar o preço (por ~4 minutos, a cada 30 s)
+        if: github.event_name == 'schedule' || !inputs.teste
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          BTC_STATE: estado/btc_estado.json
+          BTC_RUN_FOR: "240"
+          BTC_EVERY: "30"
+        run: python3 btc_alerta.py
+
+      - name: Guardar a faixa (só quando mudou)
+        if: github.event_name == 'schedule' || !inputs.teste
+        run: |
+          [ -f estado/btc_estado.json ] || exit 0
+          cd estado
+          if git -C .. fetch --depth=1 origin btc-estado 2>/dev/null \
+             && git -C .. show FETCH_HEAD:btc_estado.json | cmp -s - btc_estado.json; then
+            echo "Faixa não mudou."; exit 0
+          fi
+          git init -q -b btc-estado
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add btc_estado.json
+          git commit -qm "Faixa do BTC: $(python3 -c 'import json;print(json.load(open("btc_estado.json"))["level"])')"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" btc-estado
