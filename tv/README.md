@@ -38,6 +38,13 @@ O programa:
 3. **Vincula a TV.** Na TV, abra o YouTube → **Configurações** → **Vincular com código de TV**.
    Digite no computador o código que aparece. Se tiver um vídeo passando, ele pausa e volta como teste.
 
+### 3b. Samsung? Ligue o controle direto: **`6-samsung.bat`**
+(o `2-configurar.bat` já pergunta isso no final, então só precisa deste se configurou antes)
+
+O computador aperta **Pausa** direto na TV pelo Wi-Fi de casa, em menos de 0,1 s, em vez de mandar o
+comando pelos servidores do YouTube (0,5–1 s). Os dois caminhos ficam ligados: o mais rápido ganha.
+Na primeira vez a TV mostra um aviso: aperte **Permitir** no controle.
+
 ### 4. Calibre: **`3-calibrar.bat`**
 Abre uma janela com a imagem da câmera:
 - **círculo verde** = boca, tudo certo · **vermelho** = dedo na boca · **amarelo** = rosto tapado

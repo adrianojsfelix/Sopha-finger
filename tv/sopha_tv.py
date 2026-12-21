@@ -12,7 +12,9 @@ YouTube (o que o celular usa para mandar vídeos para a TV).
 Uso:
     python sopha_tv.py configurar   # passo a passo: câmera + TV
     python sopha_tv.py camera       # só configurar a câmera
-    python sopha_tv.py tv           # só vincular a TV
+    python sopha_tv.py tv           # só vincular a TV (YouTube)
+    python sopha_tv.py samsung      # controle direto da Samsung (mais rápido)
+    python sopha_tv.py testar-tv    # pausa e volta, para conferir
     python sopha_tv.py calibrar     # abre uma janela com a imagem da câmera e os pontos detectados
     python sopha_tv.py              # roda normalmente
 """
@@ -25,6 +27,7 @@ os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")      # esconde avisos técnic
 os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")   # e do FFmpeg
 
 import asyncio
+import contextlib
 import csv
 import ipaddress
 import json
@@ -445,6 +448,155 @@ class TV:
 
 # --------------------------------------------------------------------------- lógica principal
 
+class _AnyConnected:
+    """Imita um asyncio.Event: 'conectado' se qualquer um dos controles estiver."""
+
+    def __init__(self, items):
+        self.items = items
+
+    def is_set(self) -> bool:
+        return any(i.connected.is_set() for i in self.items)
+
+    async def wait(self) -> None:
+        while not self.is_set():
+            await asyncio.sleep(0.2)
+
+
+class SamsungRemote:
+    """Controle remoto pela rede da Samsung: aperta Pausa/Play direto na TV, pelo Wi-Fi de casa.
+
+    É bem mais rápido que o comando pelo YouTube (que vai e volta pelos servidores do Google).
+    Na primeira vez a TV mostra um aviso pedindo para Permitir o "Sopha Finger".
+    """
+
+    NAME = "Sopha Finger"
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.ip = cfg["samsung"]["ip"]
+        self.remote = None
+        self.connected = asyncio.Event()
+        self.state = None
+        self.lock = asyncio.Lock()
+
+    paused = False
+    playing = False
+    state_name = "desconhecido"
+
+    async def _open(self):
+        from samsungtvws.async_remote import SamsungTVWSAsyncRemote
+
+        remote = SamsungTVWSAsyncRemote(self.ip, token=self.cfg["samsung"].get("token"), port=8002,
+                                        timeout=4, key_press_delay=0, name=self.NAME)
+        await remote.start_listening()
+        if remote.token and remote.token != self.cfg["samsung"].get("token"):
+            self.cfg["samsung"]["token"] = remote.token
+            save_config(self.cfg)
+        return remote
+
+    async def _ensure(self):
+        async with self.lock:
+            if self.remote is None or not self.remote.is_alive():
+                self.connected.clear()
+                if self.remote is not None:
+                    with contextlib.suppress(Exception):
+                        await self.remote.close()
+                self.remote = await self._open()
+                self.connected.set()
+            return self.remote
+
+    async def run(self) -> None:
+        """Mantém a conexão aberta para o comando sair na hora."""
+        was = False
+        while True:
+            try:
+                await self._ensure()
+                if not was:
+                    log.info("Controle direto da Samsung conectado (%s).", self.ip)
+                was = True
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if was:
+                    log.info("Controle direto da Samsung desconectou (TV desligada?).")
+                was = False
+                self.connected.clear()
+                self.remote = None
+            await asyncio.sleep(10)
+
+    async def key(self, key: str) -> bool:
+        from samsungtvws.remote import SendRemoteKey
+
+        for attempt in (1, 2):
+            try:
+                remote = await self._ensure()
+                await remote.send_command(SendRemoteKey.click(key), key_press_delay=0)
+                return True
+            except Exception as e:
+                self.connected.clear()
+                self.remote = None
+                if attempt == 2:
+                    log.warning("Samsung: não consegui enviar %s (%s).", key, e or type(e).__name__)
+        return False
+
+    async def pause(self) -> bool:
+        t0 = time.monotonic()
+        ok = await self.key("KEY_PAUSE")
+        if ok:
+            log.info("   (Samsung: Pausa apertada em %.2f s)", time.monotonic() - t0)
+        return ok
+
+    async def play(self) -> bool:
+        return await self.key("KEY_PLAY")
+
+
+class TVGroup:
+    """Manda cada comando por todos os caminhos ao mesmo tempo: o mais rápido ganha.
+
+    Pausar o que já está pausado (ou dar play no que já está tocando) não faz nada,
+    então o comando repetido que chega depois é inofensivo.
+    """
+
+    def __init__(self, lounge: "TV | None", samsung: SamsungRemote | None):
+        self.lounge, self.samsung = lounge, samsung
+        self.items = [x for x in (samsung, lounge) if x]
+        self.connected = _AnyConnected(self.items)
+
+    @property
+    def state(self):
+        return self.lounge.state if self.lounge else None
+
+    @property
+    def paused(self) -> bool:
+        return bool(self.lounge and self.lounge.paused)
+
+    @property
+    def playing(self) -> bool:
+        return bool(self.lounge and self.lounge.playing)
+
+    @property
+    def state_name(self) -> str:
+        parts = []
+        if self.samsung:
+            parts.append("Samsung direto " + ("ok" if self.samsung.connected.is_set() else "--"))
+        if self.lounge:
+            parts.append("YouTube " + (self.lounge.state_name if self.lounge.connected.is_set() else "--"))
+        return ", ".join(parts)
+
+    async def _all(self, name: str) -> bool:
+        results = await asyncio.gather(*(getattr(i, name)() for i in self.items), return_exceptions=True)
+        return any(r is True for r in results)
+
+    async def pause(self) -> bool:
+        return await self._all("pause")
+
+    async def play(self) -> bool:
+        return await self._all("play")
+
+    async def run(self) -> None:
+        await asyncio.gather(*(i.run() for i in self.items))
+
+
 def beep():
     try:
         import winsound
@@ -526,7 +678,7 @@ class Watcher:
         return "perto..." if near else "ok"
 
 
-def run_detection(cfg: dict, tv: TV | None, loop, stop: threading.Event, show: bool) -> None:
+def run_detection(cfg: dict, tv: "TVGroup | None", loop, stop: threading.Event, show: bool) -> None:
     cam = Camera(cfg["camera_url"], cfg.get("rtsp_transport", "udp"))
     detector = Detector()
     watcher = Watcher(cfg, tv, loop)
@@ -563,8 +715,7 @@ def run_detection(cfg: dict, tv: TV | None, loop, stop: threading.Event, show: b
                     pessoa = "pessoa vista"
                 dedo = (f"dedo mais perto da boca: {det.best:.2f} (pausa abaixo de {th:.2f})"
                         if det.best < 9 else "nenhuma mão perto do rosto")
-                tv_txt = ("TV: não vinculada" if tv is None else
-                          f"TV: conectada, {tv.state_name}" if tv.connected.is_set() else "TV: desconectada")
+                tv_txt = "TV: não vinculada" if tv is None else f"TV: {tv.state_name}"
                 log.info("Status — %s | %s | %s", pessoa, dedo, tv_txt)
 
             if show:
@@ -596,7 +747,9 @@ def run_detection(cfg: dict, tv: TV | None, loop, stop: threading.Event, show: b
 
 async def main_async(cfg: dict, show: bool) -> None:
     loop = asyncio.get_running_loop()
-    tv = TV(cfg["tv"]) if cfg.get("tv") else None
+    lounge = TV(cfg["tv"]) if cfg.get("tv") else None
+    samsung = SamsungRemote(cfg) if cfg.get("samsung") else None
+    tv = TVGroup(lounge, samsung) if (lounge or samsung) else None
     if tv is None:
         log.warning("Nenhuma TV vinculada: vou só detectar (rode 'configurar' ou 'tv' para vincular).")
     stop = threading.Event()
@@ -606,8 +759,8 @@ async def main_async(cfg: dict, show: bool) -> None:
     try:
         while det_thread.is_alive():
             await asyncio.sleep(0.5)
-            if tv and tv.auth != cfg.get("tv"):
-                cfg["tv"] = tv.auth
+            if lounge and lounge.auth != cfg.get("tv"):
+                cfg["tv"] = lounge.auth
                 save_config(cfg)
     finally:
         stop.set()
@@ -627,24 +780,7 @@ def local_ip() -> str | None:
 
 
 def scan_rtsp(port: int = 554) -> list[str]:
-    ip = local_ip()
-    if not ip:
-        return []
-    net = ipaddress.ip_network(ip + "/24", strict=False)
-
-    def probe(host):
-        try:
-            with socket.create_connection((str(host), port), timeout=0.6):
-                return str(host)
-        except OSError:
-            return None
-
-    with ThreadPoolExecutor(64) as ex:
-        return [h for h in ex.map(probe, net.hosts()) if h and h != ip]
-
-
-# Senhas que a Yoosee costuma vir de fábrica (ou que o app define sozinho em modelos antigos).
-YOOSEE_DEFAULT_PASSWORDS = ["", "123", "888888", "admin", "12345678", "123456", "00000000"]
+    return scan_port(port)
 
 
 def _is_ip(text: str) -> bool:
@@ -736,6 +872,86 @@ def setup_camera(cfg: dict) -> bool:
     return False
 
 
+def scan_port(port: int, timeout: float = 0.6) -> list[str]:
+    ip = local_ip()
+    if not ip:
+        return []
+    net = ipaddress.ip_network(ip + "/24", strict=False)
+
+    def probe(host):
+        try:
+            with socket.create_connection((str(host), port), timeout=timeout):
+                return str(host)
+        except OSError:
+            return None
+
+    with ThreadPoolExecutor(64) as ex:
+        return [h for h in ex.map(probe, net.hosts()) if h and h != ip]
+
+
+def samsung_info(ip: str) -> dict | None:
+    """A Samsung responde com seus dados em http://IP:8001/api/v2/."""
+    try:
+        with urllib.request.urlopen(f"http://{ip}:8001/api/v2/", timeout=3) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        dev = data.get("device", {})
+        if "samsung" in json.dumps(data).lower():
+            return {"nome": data.get("name") or dev.get("name") or "Samsung", "modelo": dev.get("modelName", "")}
+    except Exception:
+        pass
+    return None
+
+
+async def setup_samsung_async(cfg: dict) -> bool:
+    from samsungtvws.async_remote import SamsungTVWSAsyncRemote
+    from samsungtvws.exceptions import UnauthorizedError
+
+    print("\n=== Samsung: controle direto (mais rápido) ===")
+    print("Deixe a TV ligada. Procurando a Samsung na rede…")
+    tvs = [(ip, info) for ip in scan_port(8001) if (info := samsung_info(ip))]
+    if tvs:
+        for i, (ip, info) in enumerate(tvs, 1):
+            print(f"  {i}) {info['nome']} {info['modelo']}  ({ip})")
+        choice = ask("Digite o NÚMERO da lista ou o IP", "1")
+        if choice.isdigit() and 0 < int(choice) <= len(tvs):
+            ip = tvs[int(choice) - 1][0]
+        else:
+            ip = choice if _is_ip(choice) else tvs[0][0]
+    else:
+        print("Não achei. Veja o IP na TV: Configurações → Geral → Rede → Status da rede → Configurações de IP.")
+        ip = ask("IP da TV (Enter para pular)")
+        if not ip:
+            return False
+
+    print("\n👉 Vai aparecer um aviso na TV pedindo acesso do 'Sopha Finger'.")
+    print("   Aperte PERMITIR com o controle remoto (você tem 1 minuto).")
+    remote = SamsungTVWSAsyncRemote(ip, port=8002, timeout=5, key_press_delay=0, name=SamsungRemote.NAME)
+    try:
+        await asyncio.wait_for(remote.start_listening(), 60)
+    except UnauthorizedError:
+        print("❌ A TV recusou. Para liberar: Configurações → Geral → Gerenciador de dispositivos externos")
+        print("   → Gerenciador de conexão de dispositivos → Lista de dispositivos → 'Sopha Finger' → Permitir.")
+        return False
+    except (asyncio.TimeoutError, Exception) as e:
+        print(f"❌ Não deu certo ({type(e).__name__}). A TV está ligada e no mesmo Wi-Fi?")
+        with contextlib.suppress(Exception):
+            await remote.close()
+        return False
+    cfg["samsung"] = {"ip": ip, "token": remote.token}
+    save_config(cfg)
+    print("✅ Samsung liberada!")
+    ans = ask("Quer testar agora? Deixe um vídeo tocando na TV e aperte Enter (ou digite n)", "s")
+    if not ans.lower().startswith("n"):
+        from samsungtvws.remote import SendRemoteKey
+        await remote.send_command(SendRemoteKey.click("KEY_PAUSE"), key_press_delay=0)
+        print("   Pausei. Voltando em 3 s…")
+        await asyncio.sleep(3)
+        await remote.send_command(SendRemoteKey.click("KEY_PLAY"), key_press_delay=0)
+    with contextlib.suppress(Exception):
+        await remote.close()
+    return True
+
+
 async def pair_tv_async(cfg: dict) -> bool:
     from pyytlounge import YtLoungeApi
 
@@ -764,35 +980,51 @@ async def pair_tv_async(cfg: dict) -> bool:
 
 
 async def test_tv_async(cfg: dict) -> None:
-    if not cfg.get("tv"):
-        print("Nenhuma TV vinculada. Rode 2-configurar.bat (ou: python sopha_tv.py tv).")
+    if not cfg.get("tv") and not cfg.get("samsung"):
+        print("Nenhuma TV vinculada. Rode 2-configurar.bat.")
         return
-    print("Deixe um vídeo TOCANDO no YouTube da TV.")
-    tv = TV(cfg["tv"])
-    task = asyncio.create_task(tv.run())
-    try:
-        await asyncio.wait_for(tv.connected.wait(), 20)
-    except asyncio.TimeoutError:
-        print("❌ Não consegui conectar na TV em 20 s. O app do YouTube está aberto na TV?")
-        print("   Se estiver, vincule de novo: python sopha_tv.py tv  (ou 2-configurar.bat)")
+    print("Deixe um vídeo TOCANDO no YouTube da TV.\n")
+
+    if cfg.get("samsung"):
+        print("1) Controle direto da Samsung (Wi-Fi de casa):")
+        sam = SamsungRemote(cfg)
+        t0 = time.monotonic()
+        if await sam.pause():
+            print(f"   pausou em {time.monotonic() - t0:.2f} s. Voltando em 3 s…")
+            await asyncio.sleep(3)
+            await sam.play()
+        else:
+            print("   FALHOU. Rode: python sopha_tv.py samsung  (ou 2-configurar.bat)")
+        await asyncio.sleep(3)
+
+    if cfg.get("tv"):
+        print("2) Pelo YouTube (internet):")
+        tv = TV(cfg["tv"])
+        task = asyncio.create_task(tv.run())
+        try:
+            await asyncio.wait_for(tv.connected.wait(), 20)
+        except asyncio.TimeoutError:
+            print("   ❌ Não conectou em 20 s. O app do YouTube está aberto na TV?")
+            task.cancel()
+            return
+        await asyncio.sleep(2)
+        t0 = time.monotonic()
+        ok = await tv.pause()
+        print(f"   pausar: {'ok em %.2f s' % (time.monotonic() - t0) if ok else 'FALHOU'}. Voltando em 3 s…")
+        await asyncio.sleep(3)
+        await tv.play()
+        await asyncio.sleep(1)
+        if cfg.get("tv") != tv.auth:
+            cfg["tv"] = tv.auth
+            save_config(cfg)
         task.cancel()
-        return
-    await asyncio.sleep(2)
-    print(f"✅ Conectado. Estado na TV: {tv.state_name}. Pausando…")
-    print("   pausar:", "ok" if await tv.pause() else "FALHOU")
-    await asyncio.sleep(4)
-    print("   voltar a tocar:", "ok" if await tv.play() else "FALHOU")
-    await asyncio.sleep(1)
-    if cfg.get("tv") != tv.auth:
-        cfg["tv"] = tv.auth
-        save_config(cfg)
-    print("Se a TV pausou e voltou, a parte da TV está funcionando.")
-    task.cancel()
+    print("\nSe a TV pausou e voltou, está tudo certo.")
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
     logging.getLogger("pyytlounge").setLevel(logging.CRITICAL)
+    logging.getLogger("samsungtvws").setLevel(logging.ERROR)
     cmd = sys.argv[1] if len(sys.argv) > 1 else "rodar"
     cfg = load_config()
 
@@ -807,7 +1039,15 @@ def main() -> None:
         while not ok and ask("Tentar de novo? (s/n)", "s").lower().startswith("s"):
             ok = asyncio.run(pair_tv_async(cfg))
         if cmd == "configurar":
+            if ask("\nSua TV é Samsung? (s/n)", "s").lower().startswith("s"):
+                asyncio.run(setup_samsung_async(cfg))
             print("\nPronto! Agora rode 'calibrar' para ajustar, ou 'iniciar' para usar.")
+        return
+
+    if cmd == "samsung":
+        ok = asyncio.run(setup_samsung_async(cfg))
+        while not ok and ask("Tentar de novo? (s/n)", "s").lower().startswith("s"):
+            ok = asyncio.run(setup_samsung_async(cfg))
         return
 
     if cmd == "testar-tv":
