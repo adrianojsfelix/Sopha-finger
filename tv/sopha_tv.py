@@ -63,12 +63,12 @@ DEFAULT_CONFIG = {
     # Distância máxima dedo → boca, em "larguras de rosto". Menor = só quando bem dentro.
     "sensibilidade": 0.30,
     # Segundos com o dedo na boca até pausar.
-    "tempo_para_pausar": 0.5,
+    "tempo_para_pausar": 0.25,
     # Segundos com o dedo fora até voltar a tocar.
-    "tempo_para_voltar": 2.0,
+    "tempo_para_voltar": 1.0,
     "voltar_sozinho": True,
     "bip_no_computador": False,
-    "deteccoes_por_segundo": 10,
+    "deteccoes_por_segundo": 15,
     "tv": None,
 }
 
@@ -80,7 +80,12 @@ log = logging.getLogger("sopha")
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     if CONFIG_FILE.exists():
-        cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+        saved = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        # Quem tinha os tempos padrão antigos (mais lentos) passa para os novos.
+        for key, old in (("tempo_para_pausar", 0.5), ("tempo_para_voltar", 2.0), ("deteccoes_por_segundo", 10)):
+            if saved.get(key) == old:
+                saved[key] = DEFAULT_CONFIG[key]
+        cfg.update(saved)
     return cfg
 
 
@@ -117,7 +122,8 @@ class _AvCapture:
 
         self._frames = None
         self.container = None
-        options = {"allowed_media_types": "video", "fflags": "nobuffer", "flags": "low_delay"}
+        options = {"allowed_media_types": "video", "fflags": "nobuffer", "flags": "low_delay",
+                   "max_delay": "100000", "analyzeduration": "1000000", "probesize": "500000"}
         if url.lower().startswith("rtsp://"):
             options["rtsp_transport"] = transport
         try:
@@ -137,7 +143,7 @@ class _AvCapture:
         if self._frames is None:
             return False, None
         try:
-            return True, next(self._frames).to_ndarray(format="bgr24")
+            return True, next(self._frames)
         except Exception as e:
             _AvCapture.last_error = str(e) or type(e).__name__
             self._frames = None
@@ -150,6 +156,16 @@ class _AvCapture:
             except Exception:
                 pass
         self.container, self._frames = None, None
+
+
+def to_bgr(frame, max_width: int = 1280):
+    """Converte um quadro do PyAV para imagem do OpenCV, já reduzindo se for grande."""
+    if frame is None or not hasattr(frame, "reformat"):
+        return frame
+    if frame.width > max_width:
+        h = int(frame.height * max_width / frame.width) // 2 * 2
+        return frame.reformat(width=max_width, height=h, format="bgr24").to_ndarray()
+    return frame.to_ndarray(format="bgr24")
 
 
 def open_capture(url: str, transport: str = "udp", timeout: float = 8.0) -> _AvCapture:
@@ -198,9 +214,13 @@ class Camera:
                 log.warning("Perdi a imagem da câmera. Reconectando…")
                 time.sleep(2)
 
-    def latest(self):
+    def latest(self, skip_time: float | None = None):
+        """Quadro mais recente. Se for o mesmo de skip_time, devolve None (não converte à toa)."""
         with self.lock:
-            return self.frame, self.frame_time
+            frame, t = self.frame, self.frame_time
+        if frame is None or t == skip_time:
+            return None, t
+        return to_bgr(frame), t
 
     def close(self) -> None:
         self.stop.set()
@@ -213,7 +233,7 @@ def grab_one_frame(url: str, timeout: float = 12.0, transport: str = "udp"):
         while time.time() - t0 < timeout and cap.isOpened():
             ok, frame = cap.read()
             if ok:
-                return frame
+                return to_bgr(frame, 4096)
         return None
     finally:
         cap.release()
@@ -403,9 +423,12 @@ class TV:
     async def pause(self) -> bool:
         if self.api and self.connected.is_set():
             try:
+                t0 = time.monotonic()
                 ok = await self.api.pause()
                 if not ok:
                     log.warning("A TV não aceitou o comando de pausar.")
+                else:
+                    log.info("   (pausa enviada à TV em %.1f s)", time.monotonic() - t0)
                 return ok
             except Exception as e:
                 log.warning("Falha ao pausar: %s", e)
@@ -513,8 +536,8 @@ def run_detection(cfg: dict, tv: TV | None, loop, stop: threading.Event, show: b
     try:
         while not stop.is_set():
             t_start = time.monotonic()
-            frame, ft = cam.latest()
-            if frame is None or ft == last_frame_t:
+            frame, ft = cam.latest(skip_time=last_frame_t)
+            if frame is None:
                 time.sleep(0.02)
                 continue
             last_frame_t = ft

@@ -66,11 +66,11 @@ Deixe a janela aberta enquanto ela assiste. Cada vez que acontece aparece uma li
 | Campo | Padrão | O que faz |
 |---|---|---|
 | `sensibilidade` | `0.30` | Tamanho do círculo da boca, em larguras de rosto. Menor = só quando o dedo está bem na boca. |
-| `tempo_para_pausar` | `0.5` | Segundos com o dedo na boca até pausar. |
-| `tempo_para_voltar` | `2.0` | Segundos com o dedo fora até voltar a tocar. |
+| `tempo_para_pausar` | `0.25` | Segundos com o dedo na boca até pausar. |
+| `tempo_para_voltar` | `1.0` | Segundos com o dedo fora até voltar a tocar. |
 | `voltar_sozinho` | `true` | `false` = fica pausado até alguém dar play no controle. |
 | `bip_no_computador` | `false` | Dá um bip no computador também. |
-| `deteccoes_por_segundo` | `10` | Diminua se o computador for fraco. |
+| `deteccoes_por_segundo` | `15` | Diminua se o computador for fraco. |
 
 ## Problemas comuns
 
