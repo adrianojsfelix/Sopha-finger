@@ -30,8 +30,10 @@ Baixe esta pasta `tv` e dê dois cliques em **`1-instalar.bat`**. Demora alguns 
 O programa:
 1. **Procura a câmera na rede.** Se não achar, veja o IP no app Yoosee (câmera → Configurações → Informações de rede)
    ou na lista de aparelhos do roteador.
-2. **Pede a senha da câmera.** É a senha do aparelho que você definiu no app Yoosee
-   (câmera → Configurações → Configurações de segurança → senha de administrador). O usuário é `admin`.
+2. **Pede a senha da câmera.** Não é o e-mail/senha da sua conta no app: é uma senha do próprio aparelho.
+   **Se não souber, aperte Enter** e ele testa as senhas de fábrica da Yoosee.
+   Se nenhuma servir, defina uma no app Yoosee (câmera → ⚙ Configurações → Configurações de segurança →
+   Senha do administrador) e rode de novo digitando essa senha. O usuário é `admin`.
    Se der certo, ele salva uma foto `foto_camera.jpg` para você conferir o enquadramento.
 3. **Vincula a TV.** Na TV, abra o YouTube → **Configurações** → **Vincular com código de TV**.
    Digite no computador o código que aparece. Se tiver um vídeo passando, ele pausa e volta como teste.

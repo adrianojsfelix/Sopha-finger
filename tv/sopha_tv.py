@@ -23,6 +23,8 @@ import os
 
 # A câmera manda vídeo por RTSP; via TCP é mais estável em Wi-Fi.
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|stimeout;5000000")
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")      # esconde avisos técnicos do OpenCV
+os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")   # e do FFmpeg
 
 import asyncio
 import csv
@@ -534,6 +536,10 @@ def scan_rtsp(port: int = 554) -> list[str]:
         return [h for h in ex.map(probe, net.hosts()) if h and h != ip]
 
 
+# Senhas que a Yoosee costuma vir de fábrica (ou que o app define sozinho em modelos antigos).
+YOOSEE_DEFAULT_PASSWORDS = ["", "123", "888888", "admin", "12345678", "123456", "00000000"]
+
+
 def ask(prompt: str, default: str = "") -> str:
     v = input(f"{prompt}{f' [{default}]' if default else ''}: ").strip()
     return v or default
@@ -556,29 +562,39 @@ def setup_camera(cfg: dict) -> bool:
     if not ip:
         return False
 
-    print("\nA senha é a do aparelho, a que você criou no app Yoosee.")
-    print("(app Yoosee → câmera → Configurações → Configurações de segurança → senha do administrador)")
+    print("\nA senha da câmera NÃO é a do seu e-mail do app: é uma senha do próprio aparelho.")
+    print("Se você não sabe, só aperte Enter: vou testar as senhas de fábrica da Yoosee.")
+    print("(Para definir uma: app Yoosee → câmera → Configurações → Configurações de segurança")
+    print(" → Senha do administrador.)")
     user = ask("Usuário", "admin")
-    pwd = ask("Senha da câmera")
-    auth = f"{urllib.parse.quote(user)}:{urllib.parse.quote(pwd)}@" if pwd else ""
-    candidates = [
-        f"rtsp://{auth}{ip}:554/onvif1",   # Yoosee: imagem principal (HD)
-        f"rtsp://{auth}{ip}:554/onvif2",   # Yoosee: imagem secundária (menor)
-        f"rtsp://{auth}{ip}:554/live/ch0",
-        f"rtsp://{auth}{ip}:554/11",
-    ]
-    for url in candidates:
-        print(f"Testando {url.replace(pwd, '****') if pwd else url} …")
-        frame = grab_one_frame(url)
-        if frame is not None:
-            snap = HERE / "foto_camera.jpg"
-            cv2.imwrite(str(snap), frame)
-            print(f"✅ Funcionou! Imagem {frame.shape[1]}x{frame.shape[0]}. Salvei uma foto em {snap}")
-            cfg["camera_url"] = url
-            save_config(cfg)
-            return True
-    print("❌ Não consegui ver a imagem. Confira o IP e a senha. Em algumas Yoosee é preciso")
-    print("   ativar 'ONVIF'/'RTSP' nas configurações do app, ou definir a 'senha NVR'.")
+    pwd = input("Senha da câmera (Enter = não sei): ").strip()
+    passwords = [pwd] if pwd else YOOSEE_DEFAULT_PASSWORDS
+    paths = ["onvif1", "onvif2", "live/ch0", "11"] if pwd else ["onvif1", "onvif2"]
+    for pw in passwords:
+        for path in paths:
+            auth = f"{urllib.parse.quote(user)}:{urllib.parse.quote(pw)}@" if pw else ""
+            url = f"rtsp://{auth}{ip}:554/{path}"
+            shown = f"senha {'(vazia)' if not pw else '****' if pwd else pw}"
+            print(f"Testando {ip} /{path} com {shown} …")
+            frame = grab_one_frame(url, timeout=8)
+            if frame is not None:
+                snap = HERE / "foto_camera.jpg"
+                cv2.imwrite(str(snap), frame)
+                print(f"✅ Funcionou! Imagem {frame.shape[1]}x{frame.shape[0]}. Salvei uma foto em {snap}")
+                if not pwd:
+                    print("   Dica: essa é uma senha de fábrica. Vale trocar no app Yoosee depois")
+                    print("   (e rodar a configuração de novo com a senha nova).")
+                cfg["camera_url"] = url
+                save_config(cfg)
+                return True
+    print("❌ Não consegui ver a imagem.")
+    if pwd:
+        print("   Confira a senha. Se não tiver certeza, rode de novo e aperte Enter na senha.")
+    else:
+        print("   Nenhuma senha de fábrica serviu. Defina uma senha no app Yoosee:")
+        print("   câmera → Configurações → Configurações de segurança → Senha do administrador,")
+        print("   e rode de novo digitando essa senha.")
+    print("   Em alguns modelos também é preciso ativar 'ONVIF' nas configurações do app.")
     return False
 
 
