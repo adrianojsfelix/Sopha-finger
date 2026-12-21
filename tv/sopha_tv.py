@@ -21,8 +21,6 @@ from __future__ import annotations
 
 import os
 
-# A câmera manda vídeo por RTSP; via TCP é mais estável em Wi-Fi.
-os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|stimeout;5000000")
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")      # esconde avisos técnicos do OpenCV
 os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")   # e do FFmpeg
 
@@ -60,6 +58,8 @@ MODELS = {
 
 DEFAULT_CONFIG = {
     "camera_url": "",
+    # Como o vídeo chega da câmera: "udp" (a Yoosee só aceita esse) ou "tcp".
+    "rtsp_transport": "udp",
     # Distância máxima dedo → boca, em "larguras de rosto". Menor = só quando bem dentro.
     "sensibilidade": 0.30,
     # Segundos com o dedo na boca até pausar.
@@ -102,11 +102,18 @@ def ensure_models() -> None:
 
 # --------------------------------------------------------------------------- câmera
 
+def open_capture(url: str, transport: str = "udp"):
+    """Abre a câmera. O OpenCV lê estas opções do FFmpeg cada vez que abre um vídeo."""
+    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = f"rtsp_transport;{transport}|timeout;5000000|stimeout;5000000"
+    return cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+
+
 class Camera:
     """Lê a câmera numa thread e guarda só o quadro mais recente (sem atraso acumulado)."""
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, transport: str = "udp"):
         self.url = url
+        self.transport = transport
         self.frame = None
         self.frame_time = 0.0
         self.lock = threading.Lock()
@@ -117,7 +124,7 @@ class Camera:
 
     def _run(self) -> None:
         while not self.stop.is_set():
-            cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
+            cap = open_capture(self.url, self.transport)
             if not cap.isOpened():
                 self.ok = False
                 log.warning("Não consegui abrir a câmera. Tentando de novo em 5 s…")
@@ -151,8 +158,8 @@ class Camera:
         self.stop.set()
 
 
-def grab_one_frame(url: str, timeout: float = 12.0):
-    cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+def grab_one_frame(url: str, timeout: float = 12.0, transport: str = "udp"):
+    cap = open_capture(url, transport)
     t0 = time.time()
     try:
         while time.time() - t0 < timeout and cap.isOpened():
@@ -428,7 +435,7 @@ class Watcher:
 
 
 def run_detection(cfg: dict, tv: TV | None, loop, stop: threading.Event, show: bool) -> None:
-    cam = Camera(cfg["camera_url"])
+    cam = Camera(cfg["camera_url"], cfg.get("rtsp_transport", "udp"))
     detector = Detector()
     watcher = Watcher(cfg, tv, loop)
     period = 1.0 / max(cfg["deteccoes_por_segundo"], 1)
@@ -596,9 +603,11 @@ def setup_camera(cfg: dict) -> bool:
             auth = f"{urllib.parse.quote(user)}:{urllib.parse.quote(pw)}@" if pw else ""
             url = f"rtsp://{auth}{ip}:554/{path}"
             shown = f"senha {'(vazia)' if not pw else '****' if pwd else pw}"
-            print(f"Testando {ip} /{path} com {shown} …")
-            frame = grab_one_frame(url, timeout=8)
-            if frame is not None:
+            for transport in ("udp", "tcp"):
+                print(f"Testando {ip} /{path} com {shown} via {transport.upper()} …")
+                frame = grab_one_frame(url, timeout=8, transport=transport)
+                if frame is None:
+                    continue
                 snap = HERE / "foto_camera.jpg"
                 cv2.imwrite(str(snap), frame)
                 print(f"✅ Funcionou! Imagem {frame.shape[1]}x{frame.shape[0]}. Salvei uma foto em {snap}")
@@ -606,6 +615,7 @@ def setup_camera(cfg: dict) -> bool:
                     print("   Dica: essa é uma senha de fábrica. Vale trocar no app Yoosee depois")
                     print("   (e rodar a configuração de novo com a senha nova).")
                 cfg["camera_url"] = url
+                cfg["rtsp_transport"] = transport
                 save_config(cfg)
                 return True
     print("❌ Não consegui ver a imagem.")
@@ -616,6 +626,8 @@ def setup_camera(cfg: dict) -> bool:
         print("   câmera → Configurações → Configurações de segurança → Senha do administrador,")
         print("   e rode de novo digitando essa senha.")
     print("   Em alguns modelos também é preciso ativar 'ONVIF' nas configurações do app.")
+    print("   Se o Windows perguntou sobre o Firewall e você negou, a imagem não chega:")
+    print("   libere o Python em Painel de Controle → Firewall do Windows → Permitir um app.")
     return False
 
 
