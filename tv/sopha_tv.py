@@ -540,6 +540,14 @@ def scan_rtsp(port: int = 554) -> list[str]:
 YOOSEE_DEFAULT_PASSWORDS = ["", "123", "888888", "admin", "12345678", "123456", "00000000"]
 
 
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.IPv4Address(text)
+        return True
+    except ValueError:
+        return False
+
+
 def ask(prompt: str, default: str = "") -> str:
     v = input(f"{prompt}{f' [{default}]' if default else ''}: ").strip()
     return v or default
@@ -553,12 +561,25 @@ def setup_camera(cfg: dict) -> bool:
         print("Aparelhos com vídeo (RTSP) encontrados:")
         for i, h in enumerate(found, 1):
             print(f"  {i}) {h}")
-        choice = ask("Número da câmera ou digite o IP", "1")
-        ip = found[int(choice) - 1] if choice.isdigit() and 0 < int(choice) <= len(found) else choice
+        hint = "1" if len(found) == 1 else "1, 2…"
+        choice = ask(f"Digite o NÚMERO da lista ({hint}) ou o IP", "1")
+        if choice.isdigit() and 0 < int(choice) <= len(found):
+            ip = found[int(choice) - 1]
+        elif _is_ip(choice):
+            ip = choice
+        else:
+            # Ex.: o ID da Yoosee (7033825964), que não é endereço de rede.
+            ip = found[0]
+            print(f"'{choice}' não é um endereço de rede (o ID do app Yoosee não serve aqui).")
+            print(f"Vou usar a câmera encontrada: {ip}")
     else:
         print("Não achei sozinho. Veja o IP no app Yoosee (câmera → Configurações → Rede)")
-        print("ou na lista de aparelhos do seu roteador.")
+        print("ou na lista de aparelhos do seu roteador. É algo como 192.168.1.33,")
+        print("não o ID da câmera no app.")
         ip = ask("IP da câmera (ex.: 192.168.0.25)")
+        while ip and not _is_ip(ip):
+            print("Isso não parece um IP (tem que ter 4 números separados por pontos).")
+            ip = ask("IP da câmera (ex.: 192.168.0.25)")
     if not ip:
         return False
 
