@@ -48,6 +48,13 @@ Peça para ela (ou faça você mesmo) pôr o dedo na boca, a mão no queixo, co�
 Ajuste até só o dedo na boca ficar vermelho.
 
 ### 5. Use: **`4-iniciar.bat`**
+
+A cada 10 segundos aparece uma linha de status, por exemplo:
+`Status — pessoa vista | dedo mais perto da boca: 0.45 (pausa abaixo de 0.30) | TV: conectada, tocando`
+
+### Não pausou? **`5-testar-tv.bat`**
+Com um vídeo tocando na TV, ele conecta, pausa por 4 s e volta. Se isso funcionar, a parte da TV está ok
+e o ajuste é na detecção (veja a linha de status e use o `3-calibrar.bat`).
 Deixe a janela aberta enquanto ela assiste. Cada vez que acontece aparece uma linha
 (`👉 Dedo na boca!`), e tudo é anotado em `historico.csv` (abre no Excel).
 

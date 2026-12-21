@@ -359,6 +359,16 @@ class TV:
         self.listener = Listener()
 
     @property
+    def paused(self) -> bool:
+        return self.state == self._State.Paused
+
+    @property
+    def state_name(self) -> str:
+        names = {"Playing": "tocando", "Paused": "pausado", "Stopped": "parado", "Buffering": "carregando",
+                 "Starting": "carregando", "Advertisement": "anúncio", "Cued": "pronto"}
+        return names.get(getattr(self.state, "name", ""), "desconhecido")
+
+    @property
     def playing(self) -> bool:
         S = self._State
         return self.state in (S.Playing, S.Starting, S.Buffering)
@@ -393,7 +403,10 @@ class TV:
     async def pause(self) -> bool:
         if self.api and self.connected.is_set():
             try:
-                return await self.api.pause()
+                ok = await self.api.pause()
+                if not ok:
+                    log.warning("A TV não aceitou o comando de pausar.")
+                return ok
             except Exception as e:
                 log.warning("Falha ao pausar: %s", e)
         return False
@@ -450,11 +463,19 @@ class Watcher:
         if not self.alerting and self.score >= hold:
             self.alerting, self.alert_start, self.clear_since = True, now, None
             self.count_today += 1
-            playing = self.tv.playing if self.tv else False
-            log.info("👉 Dedo na boca! (%dª vez hoje)%s", self.count_today, " Pausando a TV." if playing else "")
-            if playing or (self.tv and self.tv.state is None):
+            if self.tv is None:
+                log.info("👉 Dedo na boca! (%dª vez hoje) — nenhuma TV vinculada.", self.count_today)
+            elif not self.tv.connected.is_set():
+                log.info("👉 Dedo na boca! (%dª vez hoje) — mas a TV não está conectada.", self.count_today)
+            else:
+                log.info("👉 Dedo na boca! (%dª vez hoje) Pausando a TV (estava: %s).",
+                         self.count_today, self.tv.state_name)
+            if self.tv:
+                # Pausar o que já está pausado não faz mal. Só damos play depois
+                # se não sabíamos que já estava pausado (pausado por um adulto).
+                self.paused_by_us = not self.tv.paused
                 self._tv("pause")
-                self.paused_by_us, self.last_pause_cmd = True, now
+                self.last_pause_cmd = now
             if self.cfg["bip_no_computador"]:
                 beep()
             log_history("dedo_na_boca")
@@ -511,9 +532,17 @@ def run_detection(cfg: dict, tv: TV | None, loop, stop: threading.Event, show: b
             last_t = now
             status = watcher.update(det.near, dt, now)
 
-            if not det.person and now - last_status_print > 30:
-                log.info("Não estou vendo ninguém na imagem.")
+            if now - last_status_print > 10:
                 last_status_print = now
+                if not det.person:
+                    pessoa = "ninguém na imagem" if not det.mouth else "rosto tapado"
+                else:
+                    pessoa = "pessoa vista"
+                dedo = (f"dedo mais perto da boca: {det.best:.2f} (pausa abaixo de {th:.2f})"
+                        if det.best < 9 else "nenhuma mão perto do rosto")
+                tv_txt = ("TV: não vinculada" if tv is None else
+                          f"TV: conectada, {tv.state_name}" if tv.connected.is_set() else "TV: desconectada")
+                log.info("Status — %s | %s | %s", pessoa, dedo, tv_txt)
 
             if show:
                 tv_txt = "TV: conectada" if tv and tv.connected.is_set() else "TV: --"
@@ -711,6 +740,33 @@ async def pair_tv_async(cfg: dict) -> bool:
         return True
 
 
+async def test_tv_async(cfg: dict) -> None:
+    if not cfg.get("tv"):
+        print("Nenhuma TV vinculada. Rode 2-configurar.bat (ou: python sopha_tv.py tv).")
+        return
+    print("Deixe um vídeo TOCANDO no YouTube da TV.")
+    tv = TV(cfg["tv"])
+    task = asyncio.create_task(tv.run())
+    try:
+        await asyncio.wait_for(tv.connected.wait(), 20)
+    except asyncio.TimeoutError:
+        print("❌ Não consegui conectar na TV em 20 s. O app do YouTube está aberto na TV?")
+        print("   Se estiver, vincule de novo: python sopha_tv.py tv  (ou 2-configurar.bat)")
+        task.cancel()
+        return
+    await asyncio.sleep(2)
+    print(f"✅ Conectado. Estado na TV: {tv.state_name}. Pausando…")
+    print("   pausar:", "ok" if await tv.pause() else "FALHOU")
+    await asyncio.sleep(4)
+    print("   voltar a tocar:", "ok" if await tv.play() else "FALHOU")
+    await asyncio.sleep(1)
+    if cfg.get("tv") != tv.auth:
+        cfg["tv"] = tv.auth
+        save_config(cfg)
+    print("Se a TV pausou e voltou, a parte da TV está funcionando.")
+    task.cancel()
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
     logging.getLogger("pyytlounge").setLevel(logging.CRITICAL)
@@ -729,6 +785,10 @@ def main() -> None:
             ok = asyncio.run(pair_tv_async(cfg))
         if cmd == "configurar":
             print("\nPronto! Agora rode 'calibrar' para ajustar, ou 'iniciar' para usar.")
+        return
+
+    if cmd == "testar-tv":
+        asyncio.run(test_tv_async(cfg))
         return
 
     if not cfg["camera_url"]:
