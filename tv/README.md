@@ -65,8 +65,17 @@ e o ajuste é na detecção (veja a linha de status e use o `3-calibrar.bat`).
 Deixe a janela aberta enquanto ela assiste. Cada vez que acontece aparece uma linha
 (`👉 Dedo na boca!`), e tudo é anotado em `historico.csv` (abre no Excel).
 
-> Dica: para iniciar sozinho quando o computador liga, aperte `Win+R`, digite `shell:startup`
-> e coloque lá um atalho para o `4-iniciar.bat`.
+### 6. Automático: **`7-ligar-automatico.bat`**
+Depois disso o Sopha Finger abre **sozinho e escondido** (sem janela) toda vez que você entra no Windows,
+e se recupera sozinho se a câmera, a TV ou o Wi-Fi caírem.
+
+- **Modo economia:** com a TV desligada ou sem vídeo tocando, ele para de analisar a câmera.
+- **`9-ver-registro.bat`** abre o registro (`sopha.log`) para ver o que ele andou fazendo.
+- **`8-desligar-automatico.bat`** desliga o automático e fecha o programa (por exemplo, para usar o `3-calibrar.bat`).
+- O PC precisa estar **ligado e com o Windows aberto** (não precisa ficar na tela). O `7-ligar-automatico.bat`
+  oferece desligar a suspensão do PC quando está na tomada.
+- Para o PC entrar no Windows sozinho depois de ligar (sem digitar senha): `Win+R` → `netplwiz` →
+  desmarque "Os usuários devem digitar um nome de usuário e senha". Só faça isso se o PC ficar em casa.
 
 ## Ajustes finos (`config.json`)
 
@@ -78,6 +87,7 @@ Deixe a janela aberta enquanto ela assiste. Cada vez que acontece aparece uma li
 | `voltar_sozinho` | `true` | `false` = fica pausado até alguém dar play no controle. |
 | `bip_no_computador` | `false` | Dá um bip no computador também. |
 | `deteccoes_por_segundo` | `15` | Diminua se o computador for fraco. |
+| `economizar` | `true` | Não analisa a câmera quando não tem vídeo tocando na TV. |
 
 ## Problemas comuns
 

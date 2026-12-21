@@ -5,3 +5,4 @@ foto_camera.jpg
 modelos/
 .venv/
 __pycache__/
+sopha.log*

@@ -72,6 +72,8 @@ DEFAULT_CONFIG = {
     "voltar_sozinho": True,
     "bip_no_computador": False,
     "deteccoes_por_segundo": 15,
+    # Para de analisar a câmera quando a TV está desligada ou sem vídeo tocando.
+    "economizar": True,
     "tv": None,
 }
 
@@ -575,6 +577,16 @@ class TVGroup:
         return bool(self.lounge and self.lounge.playing)
 
     @property
+    def watching(self) -> bool:
+        """Tem vídeo passando (ou não dá para saber)? Se não, dá para economizar."""
+        if self.lounge and self.lounge.connected.is_set() and self.lounge.state is not None:
+            S = self.lounge._State
+            return self.lounge.state in (S.Playing, S.Starting, S.Buffering, S.Advertisement)
+        if self.samsung:
+            return self.samsung.connected.is_set()   # TV ligada, estado do vídeo desconhecido
+        return True
+
+    @property
     def state_name(self) -> str:
         parts = []
         if self.samsung:
@@ -685,9 +697,21 @@ def run_detection(cfg: dict, tv: "TVGroup | None", loop, stop: threading.Event, 
     period = 1.0 / max(cfg["deteccoes_por_segundo"], 1)
     last_t, last_frame_t, last_status_print = None, 0.0, 0.0
     log.info("Vigiando… (Ctrl+C para sair)")
+    idle = False
     try:
         while not stop.is_set():
             t_start = time.monotonic()
+            # Modo economia: TV desligada ou sem vídeo → não analisa (a não ser que o
+            # vídeo esteja pausado por nós, aí precisa ver o dedo sair).
+            if cfg.get("economizar", True) and tv and not show and not watcher.alerting and not tv.watching:
+                if not idle:
+                    log.info("💤 Nada tocando na TV: economizando até o vídeo voltar.")
+                    idle = True
+                time.sleep(0.5)
+                continue
+            if idle:
+                log.info("▶️  Vídeo tocando: vigiando de novo.")
+                idle, last_t = False, None
             frame, ft = cam.latest(skip_time=last_frame_t)
             if frame is None:
                 time.sleep(0.02)
@@ -1021,11 +1045,38 @@ async def test_tv_async(cfg: dict) -> None:
     print("\nSe a TV pausou e voltou, está tudo certo.")
 
 
+LOG_FILE = HERE / "sopha.log"
+_SINGLE_INSTANCE_PORT = 47653
+_instance_socket = None
+
+
+def single_instance() -> bool:
+    """Garante que só um Sopha Finger vigia por vez (o automático e o 4-iniciar.bat juntos brigariam)."""
+    global _instance_socket
+    _instance_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        _instance_socket.bind(("127.0.0.1", _SINGLE_INSTANCE_PORT))
+        _instance_socket.listen(1)
+        return True
+    except OSError:
+        return False
+
+
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "rodar"
+    if cmd == "fundo":
+        from logging.handlers import RotatingFileHandler
+
+        handler = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s",
+                            datefmt="%d/%m %H:%M:%S", handlers=[handler])
+        # Sem janela (pythonw), não existe onde escrever: manda tudo para o arquivo.
+        if sys.stdout is None or sys.stderr is None:
+            sys.stdout = sys.stderr = handler.stream
+    else:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
     logging.getLogger("pyytlounge").setLevel(logging.CRITICAL)
     logging.getLogger("samsungtvws").setLevel(logging.ERROR)
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "rodar"
     cfg = load_config()
 
     if cmd in ("configurar", "camera"):
@@ -1057,6 +1108,20 @@ def main() -> None:
     if not cfg["camera_url"]:
         print("Câmera não configurada. Rode primeiro: python sopha_tv.py configurar")
         sys.exit(1)
+    if not single_instance():
+        msg = "O Sopha Finger já está rodando (talvez no modo automático). Feche o outro antes."
+        log.warning(msg)
+        if cmd != "fundo":
+            print(msg)
+        return
+    if cmd == "fundo":
+        log.info("=== Sopha Finger iniciado automaticamente ===")
+        while True:  # se algo der muito errado, recomeça sozinho
+            try:
+                asyncio.run(main_async(load_config(), show=False))
+            except Exception:
+                log.exception("Erro inesperado; recomeçando em 30 s")
+            time.sleep(30)
     try:
         asyncio.run(main_async(cfg, show=(cmd == "calibrar")))
     except KeyboardInterrupt:
