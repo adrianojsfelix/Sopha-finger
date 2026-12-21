@@ -1,0 +1,642 @@
+"""
+Sopha Finger para Smart TV
+==========================
+
+Lê o vídeo de uma câmera de vigilância (ex.: Yoosee) pela rede, detecta quando a
+criança põe o dedo na boca e pausa o YouTube da Smart TV. Quando o dedo sai, o
+vídeo volta a tocar.
+
+O controle da TV usa o mesmo recurso do "Vincular com código de TV" do app do
+YouTube (o que o celular usa para mandar vídeos para a TV).
+
+Uso:
+    python sopha_tv.py configurar   # passo a passo: câmera + TV
+    python sopha_tv.py camera       # só configurar a câmera
+    python sopha_tv.py tv           # só vincular a TV
+    python sopha_tv.py calibrar     # abre uma janela com a imagem da câmera e os pontos detectados
+    python sopha_tv.py              # roda normalmente
+"""
+
+from __future__ import annotations
+
+import os
+
+# A câmera manda vídeo por RTSP; via TCP é mais estável em Wi-Fi.
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|stimeout;5000000")
+
+import asyncio
+import csv
+import ipaddress
+import json
+import logging
+import math
+import socket
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import mediapipe as mp
+from mediapipe.tasks.python import BaseOptions, vision
+
+HERE = Path(__file__).resolve().parent
+CONFIG_FILE = HERE / "config.json"
+HISTORY_FILE = HERE / "historico.csv"
+MODELS_DIR = HERE / "modelos"
+MODELS = {
+    "pose": ("pose_landmarker_full.task",
+             "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task"),
+    "hand": ("hand_landmarker.task",
+             "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"),
+}
+
+DEFAULT_CONFIG = {
+    "camera_url": "",
+    # Distância máxima dedo → boca, em "larguras de rosto". Menor = só quando bem dentro.
+    "sensibilidade": 0.30,
+    # Segundos com o dedo na boca até pausar.
+    "tempo_para_pausar": 0.5,
+    # Segundos com o dedo fora até voltar a tocar.
+    "tempo_para_voltar": 2.0,
+    "voltar_sozinho": True,
+    "bip_no_computador": False,
+    "deteccoes_por_segundo": 10,
+    "tv": None,
+}
+
+log = logging.getLogger("sopha")
+
+
+# --------------------------------------------------------------------------- config
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_FILE.exists():
+        cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def ensure_models() -> None:
+    MODELS_DIR.mkdir(exist_ok=True)
+    for name, url in MODELS.values():
+        path = MODELS_DIR / name
+        if path.exists() and path.stat().st_size > 0:
+            continue
+        print(f"Baixando o detector ({name})… só na primeira vez.")
+        tmp = path.with_suffix(".part")
+        urllib.request.urlretrieve(url, tmp)
+        tmp.replace(path)
+
+
+# --------------------------------------------------------------------------- câmera
+
+class Camera:
+    """Lê a câmera numa thread e guarda só o quadro mais recente (sem atraso acumulado)."""
+
+    def __init__(self, url: str):
+        self.url = url
+        self.frame = None
+        self.frame_time = 0.0
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.ok = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        while not self.stop.is_set():
+            cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
+            if not cap.isOpened():
+                self.ok = False
+                log.warning("Não consegui abrir a câmera. Tentando de novo em 5 s…")
+                time.sleep(5)
+                continue
+            log.info("Câmera conectada.")
+            fails = 0
+            while not self.stop.is_set():
+                ok, frame = cap.read()
+                if not ok:
+                    fails += 1
+                    if fails > 25:
+                        break
+                    time.sleep(0.04)
+                    continue
+                fails = 0
+                self.ok = True
+                with self.lock:
+                    self.frame, self.frame_time = frame, time.time()
+            cap.release()
+            self.ok = False
+            if not self.stop.is_set():
+                log.warning("Perdi a imagem da câmera. Reconectando…")
+                time.sleep(2)
+
+    def latest(self):
+        with self.lock:
+            return self.frame, self.frame_time
+
+    def close(self) -> None:
+        self.stop.set()
+
+
+def grab_one_frame(url: str, timeout: float = 12.0):
+    cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+    t0 = time.time()
+    try:
+        while time.time() - t0 < timeout and cap.isOpened():
+            ok, frame = cap.read()
+            if ok:
+                return frame
+        return None
+    finally:
+        cap.release()
+
+
+# --------------------------------------------------------------------------- detecção
+
+# Pose (corpo inteiro): funciona bem de longe, como numa câmera de sala.
+P_NOSE, P_EAR_L, P_EAR_R, P_MOUTH_L, P_MOUTH_R, P_SH_L, P_SH_R = 0, 7, 8, 9, 10, 11, 12
+# Mão: pontas dos dedos e a junta logo abaixo (ajuda quando o polegar está dentro da boca).
+FINGER_POINTS = [3, 4, 7, 8, 11, 12, 15, 16, 19, 20]
+
+
+@dataclass
+class Detection:
+    mouth: tuple[float, float] | None = None
+    scale: float = 0.0            # largura aproximada do rosto, em pixels
+    person: bool = False
+    fingers: list[tuple[float, float]] = field(default_factory=list)
+    crop: tuple[int, int, int, int] | None = None
+    best: float = math.inf        # menor distância dedo→boca, em larguras de rosto
+    near: bool = False
+
+
+def _dist(a, b) -> float:
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+class Detector:
+    def __init__(self):
+        ensure_models()
+        self.pose = vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(MODELS_DIR / MODELS["pose"][0])),
+            running_mode=vision.RunningMode.VIDEO, num_poses=1,
+            min_pose_detection_confidence=0.4, min_pose_presence_confidence=0.4,
+            min_tracking_confidence=0.4,
+        ))
+        # A mão é procurada num recorte ampliado em volta do rosto: de longe a mão é
+        # pequena demais para o detector achar na imagem inteira.
+        self.hands = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(MODELS_DIR / MODELS["hand"][0])),
+            running_mode=vision.RunningMode.IMAGE, num_hands=2,
+            min_hand_detection_confidence=0.35, min_hand_presence_confidence=0.35,
+        ))
+        self.last_mouth = None  # (mouth, scale, time)
+        self.t_ms = 0
+
+    def process(self, frame_bgr, threshold: float) -> Detection:
+        H, W = frame_bgr.shape[:2]
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        self.t_ms = max(self.t_ms + 1, int(time.monotonic() * 1000))
+        det = Detection()
+
+        pose = self.pose.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), self.t_ms)
+        now = time.monotonic()
+        if pose.pose_landmarks:
+            lm = pose.pose_landmarks[0]
+            px = lambda i: (lm[i].x * W, lm[i].y * H)
+            if lm[P_NOSE].visibility > 0.4:
+                det.person = True
+                ml, mr = px(P_MOUTH_L), px(P_MOUTH_R)
+                det.mouth = ((ml[0] + mr[0]) / 2, (ml[1] + mr[1]) / 2)
+                det.scale = max(
+                    _dist(px(P_EAR_L), px(P_EAR_R)),
+                    _dist(ml, mr) * 2.6,
+                    _dist(px(P_SH_L), px(P_SH_R)) * 0.42,
+                    12.0,
+                )
+                self.last_mouth = (det.mouth, det.scale, now)
+        if det.mouth is None and self.last_mouth and now - self.last_mouth[2] < 2.0:
+            det.mouth, det.scale, _ = self.last_mouth
+
+        # Recorte em volta da boca (ou a imagem inteira se não achou ninguém).
+        if det.mouth:
+            side = int(min(max(det.scale * 5.0, 96), max(W, H)))
+            x0 = int(min(max(det.mouth[0] - side / 2, 0), max(W - side, 0)))
+            y0 = int(min(max(det.mouth[1] - side * 0.45, 0), max(H - side, 0)))
+            x1, y1 = min(x0 + side, W), min(y0 + side, H)
+        else:
+            x0, y0, x1, y1 = 0, 0, W, H
+        det.crop = (x0, y0, x1, y1)
+        crop = rgb[y0:y1, x0:x1]
+        cw, ch = crop.shape[1], crop.shape[0]
+        k = 1.0
+        if max(cw, ch) < 384:
+            k = 384 / max(cw, ch)
+            crop = cv2.resize(crop, (int(cw * k), int(ch * k)), interpolation=cv2.INTER_CUBIC)
+        crop = crop.copy()  # contíguo na memória
+        hands = self.hands.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
+        for hl in hands.hand_landmarks or []:
+            for i in FINGER_POINTS:
+                det.fingers.append((x0 + hl[i].x * crop.shape[1] / k, y0 + hl[i].y * crop.shape[0] / k))
+
+        if det.mouth and det.fingers:
+            det.best = min(_dist(f, det.mouth) for f in det.fingers) / det.scale
+        det.near = det.best < threshold
+        return det
+
+
+def draw(frame, det: Detection, threshold: float, status: str):
+    out = frame.copy()
+    if det.crop:
+        x0, y0, x1, y1 = det.crop
+        cv2.rectangle(out, (x0, y0), (x1, y1), (120, 120, 120), 1)
+    if det.mouth:
+        color = (80, 80, 255) if det.near else (100, 220, 100) if det.person else (40, 190, 250)
+        c = (int(det.mouth[0]), int(det.mouth[1]))
+        cv2.circle(out, c, max(int(threshold * det.scale), 2), color, 2)
+    for f in det.fingers:
+        cv2.circle(out, (int(f[0]), int(f[1])), 3, (180, 140, 255), -1)
+    cv2.rectangle(out, (0, 0), (out.shape[1], 34), (0, 0, 0), -1)
+    txt = status + (f"   dist={det.best:.2f}" if det.best < 9 else "")
+    cv2.putText(out, txt, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+    return out
+
+
+# --------------------------------------------------------------------------- TV (YouTube)
+
+class TV:
+    """Conversa com o app do YouTube da TV e reconecta sozinho se cair."""
+
+    def __init__(self, auth: dict):
+        from pyytlounge import EventListener, State, YtLoungeApi
+
+        self._State, self._Api = State, YtLoungeApi
+        self.auth = auth
+        self.api = None
+        self.state = None
+        self.connected = asyncio.Event()
+
+        outer = self
+
+        class Listener(EventListener):
+            async def playback_state_changed(self, event):
+                outer.state = event.state
+
+            async def now_playing_changed(self, event):
+                outer.state = event.state
+
+            async def disconnected(self, event):
+                outer.connected.clear()
+
+        self.listener = Listener()
+
+    @property
+    def playing(self) -> bool:
+        S = self._State
+        return self.state in (S.Playing, S.Starting, S.Buffering)
+
+    async def run(self) -> None:
+        while True:
+            try:
+                async with self._Api("Sopha Finger", self.listener, logger=logging.getLogger("pyytlounge")) as api:
+                    api.load_auth_state(self.auth)
+                    if not api.linked():
+                        await api.refresh_auth()
+                    if not await api.connect():
+                        await api.refresh_auth()
+                        if not await api.connect():
+                            raise RuntimeError("a TV não respondeu")
+                    self.auth = api.store_auth_state()
+                    self.api = api
+                    self.connected.set()
+                    log.info("Conectado ao YouTube da TV (%s).", api.screen_name or "TV")
+                    sub = asyncio.create_task(api.subscribe())
+                    await asyncio.sleep(1)
+                    await api.get_now_playing()
+                    await sub
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # TV desligada, Wi-Fi caiu etc.
+                log.info("TV indisponível (%s). Tentando de novo em 10 s…", e or type(e).__name__)
+            self.connected.clear()
+            self.api = None
+            await asyncio.sleep(10)
+
+    async def pause(self) -> bool:
+        if self.api and self.connected.is_set():
+            try:
+                return await self.api.pause()
+            except Exception as e:
+                log.warning("Falha ao pausar: %s", e)
+        return False
+
+    async def play(self) -> bool:
+        if self.api and self.connected.is_set():
+            try:
+                return await self.api.play()
+            except Exception as e:
+                log.warning("Falha ao dar play: %s", e)
+        return False
+
+
+# --------------------------------------------------------------------------- lógica principal
+
+def beep():
+    try:
+        import winsound
+        winsound.Beep(880, 250)
+    except Exception:
+        print("\a", end="", flush=True)
+
+
+def log_history(event: str, seconds: float = 0.0) -> None:
+    new = not HISTORY_FILE.exists()
+    with HISTORY_FILE.open("a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, delimiter=";")
+        if new:
+            w.writerow(["data_hora", "evento", "segundos"])
+        w.writerow([datetime.now().strftime("%Y-%m-%d %H:%M:%S"), event, f"{seconds:.1f}"])
+
+
+class Watcher:
+    """Máquina de estados: dedo perto por X s → pausa; fora por Y s → volta."""
+
+    def __init__(self, cfg: dict, tv: TV | None, loop: asyncio.AbstractEventLoop | None):
+        self.cfg, self.tv, self.loop = cfg, tv, loop
+        self.score = 0.0
+        self.alerting = False
+        self.paused_by_us = False
+        self.clear_since = None
+        self.alert_start = 0.0
+        self.last_pause_cmd = 0.0
+        self.count_today = 0
+
+    def _tv(self, coro_name: str):
+        if self.tv and self.loop:
+            asyncio.run_coroutine_threadsafe(getattr(self.tv, coro_name)(), self.loop)
+
+    def update(self, near: bool, dt: float, now: float) -> str:
+        hold = self.cfg["tempo_para_pausar"]
+        self.score = min(hold, self.score + dt) if near else max(0.0, self.score - dt * 0.5)
+
+        if not self.alerting and self.score >= hold:
+            self.alerting, self.alert_start, self.clear_since = True, now, None
+            self.count_today += 1
+            playing = self.tv.playing if self.tv else False
+            log.info("👉 Dedo na boca! (%dª vez hoje)%s", self.count_today, " Pausando a TV." if playing else "")
+            if playing or (self.tv and self.tv.state is None):
+                self._tv("pause")
+                self.paused_by_us, self.last_pause_cmd = True, now
+            if self.cfg["bip_no_computador"]:
+                beep()
+            log_history("dedo_na_boca")
+
+        if self.alerting:
+            # Se alguém der play com o dedo ainda na boca, pausa de novo.
+            if near and self.tv and self.tv.playing and now - self.last_pause_cmd > 2:
+                self._tv("pause")
+                self.paused_by_us, self.last_pause_cmd = True, now
+            if near:
+                self.clear_since = None
+            elif self.clear_since is None:
+                self.clear_since = now
+            elif now - self.clear_since >= self.cfg["tempo_para_voltar"]:
+                secs = self.clear_since - self.alert_start
+                log.info("✅ Dedo fora da boca (%.0f s).%s", secs,
+                         " Voltando o vídeo." if self.paused_by_us and self.cfg["voltar_sozinho"] else "")
+                if self.paused_by_us and self.cfg["voltar_sozinho"]:
+                    self._tv("play")
+                log_history("dedo_fora", secs)
+                self.alerting, self.paused_by_us, self.score, self.clear_since = False, False, 0.0, None
+
+        if self.alerting:
+            return "DEDO NA BOCA"
+        return "perto..." if near else "ok"
+
+
+def run_detection(cfg: dict, tv: TV | None, loop, stop: threading.Event, show: bool) -> None:
+    cam = Camera(cfg["camera_url"])
+    detector = Detector()
+    watcher = Watcher(cfg, tv, loop)
+    period = 1.0 / max(cfg["deteccoes_por_segundo"], 1)
+    last_t, last_frame_t, last_status_print = None, 0.0, 0.0
+    log.info("Vigiando… (Ctrl+C para sair)")
+    try:
+        while not stop.is_set():
+            t_start = time.monotonic()
+            frame, ft = cam.latest()
+            if frame is None or ft == last_frame_t:
+                time.sleep(0.02)
+                continue
+            last_frame_t = ft
+            if time.time() - ft > 3:  # quadro velho: câmera travou
+                time.sleep(0.1)
+                continue
+            # Imagens muito grandes só deixam tudo lento.
+            if frame.shape[1] > 1280:
+                frame = cv2.resize(frame, (1280, int(frame.shape[0] * 1280 / frame.shape[1])))
+
+            th = cfg["sensibilidade"]
+            det = detector.process(frame, th)
+            now = time.monotonic()
+            dt = 0.0 if last_t is None else min(now - last_t, 0.5)
+            last_t = now
+            status = watcher.update(det.near, dt, now)
+
+            if not det.person and now - last_status_print > 30:
+                log.info("Não estou vendo ninguém na imagem.")
+                last_status_print = now
+
+            if show:
+                tv_txt = "TV: conectada" if tv and tv.connected.is_set() else "TV: --"
+                label = {"ok": "Tudo certo", "perto...": "Perto da boca...", "DEDO NA BOCA": "DEDO NA BOCA!"}[status]
+                if not det.person:
+                    label = "Ninguem na imagem" if not det.mouth else "Rosto tapado"
+                cv2.imshow("Sopha Finger - calibrar (Q para sair)", draw(frame, det, th, f"{label}   {tv_txt}"))
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27):
+                    stop.set()
+                elif key in (ord("+"), ord("=")):
+                    cfg["sensibilidade"] = round(min(cfg["sensibilidade"] + 0.02, 0.8), 2)
+                    save_config(cfg)
+                    log.info("Sensibilidade: %.2f", cfg["sensibilidade"])
+                elif key == ord("-"):
+                    cfg["sensibilidade"] = round(max(cfg["sensibilidade"] - 0.02, 0.08), 2)
+                    save_config(cfg)
+                    log.info("Sensibilidade: %.2f", cfg["sensibilidade"])
+
+            elapsed = time.monotonic() - t_start
+            if elapsed < period:
+                time.sleep(period - elapsed)
+    finally:
+        cam.close()
+        if show:
+            cv2.destroyAllWindows()
+
+
+async def main_async(cfg: dict, show: bool) -> None:
+    loop = asyncio.get_running_loop()
+    tv = TV(cfg["tv"]) if cfg.get("tv") else None
+    if tv is None:
+        log.warning("Nenhuma TV vinculada: vou só detectar (rode 'configurar' ou 'tv' para vincular).")
+    stop = threading.Event()
+    tv_task = asyncio.create_task(tv.run()) if tv else None
+    det_thread = threading.Thread(target=run_detection, args=(cfg, tv, loop, stop, show), daemon=True)
+    det_thread.start()
+    try:
+        while det_thread.is_alive():
+            await asyncio.sleep(0.5)
+            if tv and tv.auth != cfg.get("tv"):
+                cfg["tv"] = tv.auth
+                save_config(cfg)
+    finally:
+        stop.set()
+        if tv_task:
+            tv_task.cancel()
+
+
+# --------------------------------------------------------------------------- configuração guiada
+
+def local_ip() -> str | None:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
+def scan_rtsp(port: int = 554) -> list[str]:
+    ip = local_ip()
+    if not ip:
+        return []
+    net = ipaddress.ip_network(ip + "/24", strict=False)
+
+    def probe(host):
+        try:
+            with socket.create_connection((str(host), port), timeout=0.6):
+                return str(host)
+        except OSError:
+            return None
+
+    with ThreadPoolExecutor(64) as ex:
+        return [h for h in ex.map(probe, net.hosts()) if h and h != ip]
+
+
+def ask(prompt: str, default: str = "") -> str:
+    v = input(f"{prompt}{f' [{default}]' if default else ''}: ").strip()
+    return v or default
+
+
+def setup_camera(cfg: dict) -> bool:
+    print("\n=== Câmera ===")
+    print("Procurando câmeras na rede (uns 10 segundos)…")
+    found = scan_rtsp()
+    if found:
+        print("Aparelhos com vídeo (RTSP) encontrados:")
+        for i, h in enumerate(found, 1):
+            print(f"  {i}) {h}")
+        choice = ask("Número da câmera ou digite o IP", "1")
+        ip = found[int(choice) - 1] if choice.isdigit() and 0 < int(choice) <= len(found) else choice
+    else:
+        print("Não achei sozinho. Veja o IP no app Yoosee (câmera → Configurações → Rede)")
+        print("ou na lista de aparelhos do seu roteador.")
+        ip = ask("IP da câmera (ex.: 192.168.0.25)")
+    if not ip:
+        return False
+
+    print("\nA senha é a do aparelho, a que você criou no app Yoosee.")
+    print("(app Yoosee → câmera → Configurações → Configurações de segurança → senha do administrador)")
+    user = ask("Usuário", "admin")
+    pwd = ask("Senha da câmera")
+    auth = f"{urllib.parse.quote(user)}:{urllib.parse.quote(pwd)}@" if pwd else ""
+    candidates = [
+        f"rtsp://{auth}{ip}:554/onvif1",   # Yoosee: imagem principal (HD)
+        f"rtsp://{auth}{ip}:554/onvif2",   # Yoosee: imagem secundária (menor)
+        f"rtsp://{auth}{ip}:554/live/ch0",
+        f"rtsp://{auth}{ip}:554/11",
+    ]
+    for url in candidates:
+        print(f"Testando {url.replace(pwd, '****') if pwd else url} …")
+        frame = grab_one_frame(url)
+        if frame is not None:
+            snap = HERE / "foto_camera.jpg"
+            cv2.imwrite(str(snap), frame)
+            print(f"✅ Funcionou! Imagem {frame.shape[1]}x{frame.shape[0]}. Salvei uma foto em {snap}")
+            cfg["camera_url"] = url
+            save_config(cfg)
+            return True
+    print("❌ Não consegui ver a imagem. Confira o IP e a senha. Em algumas Yoosee é preciso")
+    print("   ativar 'ONVIF'/'RTSP' nas configurações do app, ou definir a 'senha NVR'.")
+    return False
+
+
+async def pair_tv_async(cfg: dict) -> bool:
+    from pyytlounge import YtLoungeApi
+
+    print("\n=== TV ===")
+    print("Na TV, abra o app do YouTube e vá em:")
+    print("  Configurações (engrenagem) → Vincular com código de TV  (ou 'Conectar com código')")
+    print("Vai aparecer um código de 12 números.")
+    code = ask("Digite o código que aparece na TV").replace(" ", "").replace("-", "")
+    async with YtLoungeApi("Sopha Finger", logger=logging.getLogger("pyytlounge")) as api:
+        try:
+            ok = await api.pair(code)
+        except Exception:
+            ok = False
+        if not ok:
+            print("❌ Não deu certo. Confira o código (ele muda de tempos em tempos) e tente de novo.")
+            return False
+        cfg["tv"] = api.store_auth_state()
+        save_config(cfg)
+        print(f"✅ TV vinculada: {api.screen_name or 'YouTube na TV'}")
+        if await api.connect():
+            print("Teste: vou pausar e dar play no que estiver passando na TV…")
+            await api.pause()
+            await asyncio.sleep(3)
+            await api.play()
+        return True
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
+    logging.getLogger("pyytlounge").setLevel(logging.CRITICAL)
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "rodar"
+    cfg = load_config()
+
+    if cmd in ("configurar", "camera"):
+        ok = setup_camera(cfg)
+        while not ok and ask("Tentar de novo? (s/n)", "s").lower().startswith("s"):
+            ok = setup_camera(cfg)
+        if cmd == "camera":
+            return
+    if cmd in ("configurar", "tv"):
+        ok = asyncio.run(pair_tv_async(cfg))
+        while not ok and ask("Tentar de novo? (s/n)", "s").lower().startswith("s"):
+            ok = asyncio.run(pair_tv_async(cfg))
+        if cmd == "configurar":
+            print("\nPronto! Agora rode 'calibrar' para ajustar, ou 'iniciar' para usar.")
+        return
+
+    if not cfg["camera_url"]:
+        print("Câmera não configurada. Rode primeiro: python sopha_tv.py configurar")
+        sys.exit(1)
+    try:
+        asyncio.run(main_async(cfg, show=(cmd == "calibrar")))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

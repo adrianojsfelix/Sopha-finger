@@ -6,7 +6,9 @@ O vídeo volta a tocar sozinho alguns segundos depois que o dedo sai.
 Tudo roda **no seu computador, dentro do navegador**: a imagem da câmera não é gravada nem enviada para lugar nenhum.
 A detecção usa o MediaPipe (do Google), que acha os pontos da mão e do rosto em cada quadro da câmera.
 
-## Como usar
+> **Assiste na Smart TV?** Veja a pasta [`tv/`](tv/README.md): usa uma câmera de vigilância (ex.: Yoosee) e pausa o YouTube da TV.
+
+## Como usar (no computador)
 
 ### Windows
 1. Baixe o projeto (botão verde **Code → Download ZIP** no GitHub) e descompacte.

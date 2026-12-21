@@ -1,0 +1,7 @@
+# Guarda a senha da câmera e o vínculo com a TV: não subir para o GitHub.
+config.json
+historico.csv
+foto_camera.jpg
+modelos/
+.venv/
+__pycache__/
