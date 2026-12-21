@@ -102,10 +102,58 @@ def ensure_models() -> None:
 
 # --------------------------------------------------------------------------- câmera
 
-def open_capture(url: str, transport: str = "udp"):
-    """Abre a câmera. O OpenCV lê estas opções do FFmpeg cada vez que abre um vídeo."""
-    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = f"rtsp_transport;{transport}|timeout;5000000|stimeout;5000000"
-    return cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+class _AvCapture:
+    """Lê a câmera com o PyAV (FFmpeg), passando as opções direto para ele.
+
+    - allowed_media_types=video: abre só o vídeo. A Yoosee responde ao pedido do
+      áudio de um jeito que o FFmpeg recusa ("Nonmatching transport in server reply").
+    - rtsp_transport: a Yoosee só manda o vídeo por UDP.
+    """
+
+    last_error = ""
+
+    def __init__(self, url: str, transport: str, timeout: float = 8.0):
+        import av
+
+        self._frames = None
+        self.container = None
+        options = {"allowed_media_types": "video", "fflags": "nobuffer", "flags": "low_delay"}
+        if url.lower().startswith("rtsp://"):
+            options["rtsp_transport"] = transport
+        try:
+            self.container = av.open(url, options=options, timeout=(timeout, 5.0))
+            stream = self.container.streams.video[0]
+            stream.thread_type = "AUTO"
+            self._frames = self.container.decode(stream)
+            _AvCapture.last_error = ""
+        except Exception as e:
+            _AvCapture.last_error = str(e).split(":")[0] if str(e) else type(e).__name__
+            self.release()
+
+    def isOpened(self) -> bool:
+        return self._frames is not None
+
+    def read(self):
+        if self._frames is None:
+            return False, None
+        try:
+            return True, next(self._frames).to_ndarray(format="bgr24")
+        except Exception as e:
+            _AvCapture.last_error = str(e) or type(e).__name__
+            self._frames = None
+            return False, None
+
+    def release(self) -> None:
+        if self.container is not None:
+            try:
+                self.container.close()
+            except Exception:
+                pass
+        self.container, self._frames = None, None
+
+
+def open_capture(url: str, transport: str = "udp", timeout: float = 8.0) -> _AvCapture:
+    return _AvCapture(url, transport, timeout)
 
 
 class Camera:
@@ -136,7 +184,7 @@ class Camera:
                 ok, frame = cap.read()
                 if not ok:
                     fails += 1
-                    if fails > 25:
+                    if fails > 25 or not cap.isOpened():
                         break
                     time.sleep(0.04)
                     continue
@@ -159,7 +207,7 @@ class Camera:
 
 
 def grab_one_frame(url: str, timeout: float = 12.0, transport: str = "udp"):
-    cap = open_capture(url, transport)
+    cap = open_capture(url, transport, timeout)
     t0 = time.time()
     try:
         while time.time() - t0 < timeout and cap.isOpened():
@@ -607,6 +655,11 @@ def setup_camera(cfg: dict) -> bool:
                 print(f"Testando {ip} /{path} com {shown} via {transport.upper()} …")
                 frame = grab_one_frame(url, timeout=8, transport=transport)
                 if frame is None:
+                    err = _AvCapture.last_error.lower()
+                    if "401" in err or "unauthorized" in err:
+                        print("   → a câmera recusou a senha.")
+                    elif err:
+                        print(f"   → não deu ({_AvCapture.last_error[:80]})")
                     continue
                 snap = HERE / "foto_camera.jpg"
                 cv2.imwrite(str(snap), frame)
